@@ -1,0 +1,1351 @@
+package com.sundarambroadband.remote
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.util.Base64
+import android.view.KeyEvent
+import android.view.LayoutInflater
+import android.view.View
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.button.MaterialButton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.URLEncoder
+import java.util.Locale
+
+class MainActivity : AppCompatActivity() {
+
+    private val defaultHttpClient by lazy { EndpointVault.buildServerClient() }
+    private val connectivityManager by lazy {
+        getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    }
+
+    private lateinit var layoutHome: View
+    private lateinit var layoutConnecting: View
+    private lateinit var layoutActive: View
+    private lateinit var layoutFinished: View
+
+    private lateinit var tvDualNetGateStatus: TextView
+    private lateinit var layoutDualNetActions: View
+    private lateinit var btnFixInternetPanel: MaterialButton
+    private lateinit var btnRetryDualNet: MaterialButton
+    private lateinit var btnStartRemoteLogin: MaterialButton
+
+    private lateinit var tvServerHint: TextView
+    private lateinit var btnLangToggle: TextView
+    private lateinit var cardNoticeBanner: View
+    private lateinit var tvNoticeBannerText: TextView
+    private lateinit var tvHeroTitle: TextView
+    private lateinit var tvHeroDesc: TextView
+    private lateinit var tvDiagTitle: TextView
+    private lateinit var btnRefreshDiagnostics: TextView
+    private lateinit var tvLabelWifiNetwork: TextView
+    private lateinit var tvLabelWifiSignal: TextView
+    private lateinit var tvSignalBand: TextView
+    private lateinit var tvLabelGateway: TextView
+    private lateinit var tvLabelPing: TextView
+    private lateinit var tvLabelPacketLoss: TextView
+    private lateinit var tvPacketLoss: TextView
+    private lateinit var tvLabelMobileData: TextView
+    private lateinit var tvLabelInternetPath: TextView
+
+    private lateinit var tvToolsTitle: TextView
+    private lateinit var btnToolSpeedtest: MaterialButton
+    private lateinit var btnToolSelfcare: MaterialButton
+    private lateinit var btnToolWhatsapp: MaterialButton
+    private lateinit var btnToolTroubleshooter: MaterialButton
+    private lateinit var btnToolPlans: MaterialButton
+    private lateinit var btnToolTv: MaterialButton
+    private lateinit var btnToolCall: MaterialButton
+    private lateinit var btnToolReferral: MaterialButton
+    private lateinit var tvFooterTip: TextView
+    private lateinit var btnPrivacyHome: TextView
+
+    private lateinit var tvWifiName: TextView
+    private lateinit var tvRouterGateway: TextView
+    private lateinit var tvGatewayPing: TextView
+    private lateinit var tvMobileDataStatus: TextView
+    private lateinit var tvInternetMode: TextView
+
+    private lateinit var ivConnectingLogo: ImageView
+    private lateinit var tvConnectingBrand: TextView
+    private lateinit var tvStepRouter: TextView
+    private lateinit var tvStepInternet: TextView
+    private lateinit var tvStepServer: TextView
+
+    private lateinit var ivActiveBrandLogo: ImageView
+    private lateinit var tvActiveBrandTitle: TextView
+    private lateinit var tvTimerRemaining: TextView
+    private lateinit var tvActivePath: TextView
+    private lateinit var tvActiveBytes: TextView
+    private lateinit var llActivityLog: LinearLayout
+    private lateinit var btnSendRouterPhoto: MaterialButton
+    private lateinit var tvPhotoHint: TextView
+    private lateinit var btnStopNow: MaterialButton
+
+    private lateinit var tvFinishReason: TextView
+    private lateinit var llFinishedLogs: LinearLayout
+
+    private var latestDiagnostics: DiagnosticsSnapshot? = null
+    private var currentLang: String = AppStrings.LANG_EN
+    private var pendingDeepLinkCode: String? = null
+    private var appConfigFetchedOnce: Boolean = false
+
+    private var brandCompanyName: String = "Sundaram Broadband"
+    private var brandSupportPhone: String = "+919932978787"
+    private var brandSupportWhatsapp: String = "919932978787"
+    private var brandSpeedtestUrl: String = "https://sundaram.speedtestcustom.com/"
+    private var brandSelfcareUrl: String = "https://selfcare.sundarambroadband.co.in"
+    private var brandPlansUrl: String = "https://sundarambroadband.co.in/plans.html"
+    private var brandTvOttUrl: String = "https://sundarambroadband.co.in/tv.html"
+    private var brandNoticeBanner: String = ""
+
+    @Volatile
+    private var heldCellularNetwork: Network? = null
+    private var dualCellCallback: ConnectivityManager.NetworkCallback? = null
+    private var dualWifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var dualRefreshJob: Job? = null
+
+    private val locationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        refreshDiagnostics()
+    }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Notification permission is optional for foreground service operation */ }
+
+    private val cameraPreviewLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) {
+            uploadRouterBitmap(bitmap, "Router / ONU Camera Photo")
+        }
+    }
+
+    private val galleryPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            decodeAndUploadRouterUri(uri)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        loadSavedPreferences()
+        bindViews()
+        applyBrandingAndLanguageUi()
+        setupListeners()
+        observeTunnelState()
+        startCountdownTicker()
+        extractDeepLinkCode(intent)
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractDeepLinkCode(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        startDualNetworkHold()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (TunnelStateBus.state.value.phase == TunnelPhase.IDLE) {
+            refreshDiagnostics()
+            if (!appConfigFetchedOnce) {
+                fetchAppConfig()
+            }
+        }
+    }
+
+    override fun onStop() {
+        stopDualNetworkHold()
+        super.onStop()
+    }
+
+    private fun bindViews() {
+        layoutHome = findViewById(R.id.layoutHome)
+        layoutConnecting = findViewById(R.id.layoutConnecting)
+        layoutActive = findViewById(R.id.layoutActive)
+        layoutFinished = findViewById(R.id.layoutFinished)
+
+        tvServerHint = findViewById(R.id.tvServerHint)
+        btnLangToggle = findViewById(R.id.btnLangToggle)
+        cardNoticeBanner = findViewById(R.id.cardNoticeBanner)
+        tvNoticeBannerText = findViewById(R.id.tvNoticeBannerText)
+        tvHeroTitle = findViewById(R.id.tvHeroTitle)
+        tvHeroDesc = findViewById(R.id.tvHeroDesc)
+
+        tvDualNetGateStatus = findViewById(R.id.tvDualNetGateStatus)
+        layoutDualNetActions = findViewById(R.id.layoutDualNetActions)
+        btnFixInternetPanel = findViewById(R.id.btnFixInternetPanel)
+        btnRetryDualNet = findViewById(R.id.btnRetryDualNet)
+        btnStartRemoteLogin = findViewById(R.id.btnStartRemoteLogin)
+
+        tvDiagTitle = findViewById(R.id.tvDiagTitle)
+        btnRefreshDiagnostics = findViewById(R.id.btnRefreshDiagnostics)
+        tvLabelWifiNetwork = findViewById(R.id.tvLabelWifiNetwork)
+        tvLabelWifiSignal = findViewById(R.id.tvLabelWifiSignal)
+        tvSignalBand = findViewById(R.id.tvSignalBand)
+        tvLabelGateway = findViewById(R.id.tvLabelGateway)
+        tvLabelPing = findViewById(R.id.tvLabelPing)
+        tvLabelPacketLoss = findViewById(R.id.tvLabelPacketLoss)
+        tvPacketLoss = findViewById(R.id.tvPacketLoss)
+        tvLabelMobileData = findViewById(R.id.tvLabelMobileData)
+        tvLabelInternetPath = findViewById(R.id.tvLabelInternetPath)
+
+        tvToolsTitle = findViewById(R.id.tvToolsTitle)
+        btnToolSpeedtest = findViewById(R.id.btnToolSpeedtest)
+        btnToolSelfcare = findViewById(R.id.btnToolSelfcare)
+        btnToolWhatsapp = findViewById(R.id.btnToolWhatsapp)
+        btnToolTroubleshooter = findViewById(R.id.btnToolTroubleshooter)
+        btnToolPlans = findViewById(R.id.btnToolPlans)
+        btnToolTv = findViewById(R.id.btnToolTv)
+        btnToolCall = findViewById(R.id.btnToolCall)
+        btnToolReferral = findViewById(R.id.btnToolReferral)
+        tvFooterTip = findViewById(R.id.tvFooterTip)
+        btnPrivacyHome = findViewById(R.id.btnPrivacyHome)
+
+        tvWifiName = findViewById(R.id.tvWifiName)
+        tvRouterGateway = findViewById(R.id.tvRouterGateway)
+        tvGatewayPing = findViewById(R.id.tvGatewayPing)
+        tvMobileDataStatus = findViewById(R.id.tvMobileDataStatus)
+        tvInternetMode = findViewById(R.id.tvInternetMode)
+
+        ivConnectingLogo = findViewById(R.id.ivConnectingLogo)
+        tvConnectingBrand = findViewById(R.id.tvConnectingBrand)
+        tvStepRouter = findViewById(R.id.tvStepRouter)
+        tvStepInternet = findViewById(R.id.tvStepInternet)
+        tvStepServer = findViewById(R.id.tvStepServer)
+
+        ivActiveBrandLogo = findViewById(R.id.ivActiveBrandLogo)
+        tvActiveBrandTitle = findViewById(R.id.tvActiveBrandTitle)
+        tvTimerRemaining = findViewById(R.id.tvTimerRemaining)
+        tvActivePath = findViewById(R.id.tvActivePath)
+        tvActiveBytes = findViewById(R.id.tvActiveBytes)
+        llActivityLog = findViewById(R.id.llActivityLog)
+        btnSendRouterPhoto = findViewById(R.id.btnSendRouterPhoto)
+        tvPhotoHint = findViewById(R.id.tvPhotoHint)
+        btnStopNow = findViewById(R.id.btnStopNow)
+
+        tvFinishReason = findViewById(R.id.tvFinishReason)
+        llFinishedLogs = findViewById(R.id.llFinishedLogs)
+    }
+
+    private fun setupListeners() {
+        btnLangToggle.setOnClickListener {
+            currentLang = AppStrings.nextLang(currentLang)
+            getSharedPreferences("sundaram_prefs", MODE_PRIVATE)
+                .edit()
+                .putString("app_lang", currentLang)
+                .apply()
+            applyBrandingAndLanguageUi()
+            latestDiagnostics?.let { renderDiagnosticsSnapshot(it) }
+        }
+        btnRefreshDiagnostics.setOnClickListener {
+            if (!NetworkUtils.hasLocationPermission(this) && latestDiagnostics?.wifiConnected == true) {
+                showLocationDisclosureDialog()
+            } else {
+                refreshDiagnostics()
+            }
+        }
+        tvWifiName.setOnClickListener {
+            if (!NetworkUtils.hasLocationPermission(this)) {
+                showLocationDisclosureDialog()
+            } else if (!NetworkUtils.isSystemLocationEnabled(this)) {
+                startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+            } else {
+                refreshDiagnostics()
+            }
+        }
+        btnFixInternetPanel.setOnClickListener { showDualNetworkHelpDialog() }
+        btnRetryDualNet.setOnClickListener {
+            tvDualNetGateStatus.text = "Reconnecting Wi-Fi & Mobile Data..."
+            tvDualNetGateStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+            startDualNetworkHold()
+            scheduleDiagnosticsRefresh(500L)
+        }
+        btnStartRemoteLogin.setOnClickListener {
+            val diag = latestDiagnostics
+            if (diag != null && diag.canStartSupport) {
+                val codePrefill = pendingDeepLinkCode
+                pendingDeepLinkCode = null
+                showOtpBottomSheet(codePrefill)
+            } else {
+                showDualNetworkHelpDialog()
+            }
+        }
+        btnToolSpeedtest.setOnClickListener {
+            WebPortalActivity.launch(this, currentStrings().toolSpeedtest, brandSpeedtestUrl)
+        }
+        btnToolSelfcare.setOnClickListener {
+            WebPortalActivity.launch(this, currentStrings().toolSelfcare, brandSelfcareUrl)
+        }
+        btnToolPlans.setOnClickListener {
+            WebPortalActivity.launch(this, currentStrings().toolPlans, brandPlansUrl)
+        }
+        btnToolTv.setOnClickListener {
+            WebPortalActivity.launch(this, currentStrings().toolTvOtt, brandTvOttUrl)
+        }
+        btnToolWhatsapp.setOnClickListener { openWhatsAppDiagnostics() }
+        btnToolTroubleshooter.setOnClickListener { runAutoTroubleshooter() }
+        btnToolCall.setOnClickListener { callSupportPhone() }
+        btnToolReferral.setOnClickListener { openWhatsAppNewConnection() }
+        btnSendRouterPhoto.setOnClickListener { showPhotoPickerChooser() }
+        btnPrivacyHome.setOnClickListener { showPrivacyPolicyDialog() }
+
+        findViewById<View>(R.id.btnCancelConnecting).setOnClickListener { stopTunnelService() }
+        btnStopNow.setOnClickListener { stopTunnelService() }
+
+        findViewById<View>(R.id.btnFinishedDone).setOnClickListener {
+            TunnelStateBus.reset()
+            refreshDiagnostics()
+        }
+    }
+
+    private fun observeTunnelState() {
+        lifecycleScope.launch {
+            TunnelStateBus.state.collect { state ->
+                layoutHome.visibility = View.GONE
+                layoutConnecting.visibility = View.GONE
+                layoutActive.visibility = View.GONE
+                layoutFinished.visibility = View.GONE
+
+                when (state.phase) {
+                    TunnelPhase.IDLE -> {
+                        layoutHome.visibility = View.VISIBLE
+                    }
+                    TunnelPhase.CONNECTING -> {
+                        layoutConnecting.visibility = View.VISIBLE
+                        val brand = state.companyName.ifBlank { "Sundaram Broadband" }
+                        val logo = TunnelStateBus.activeBrandLogo
+                        if (logo != null) {
+                            ivConnectingLogo.setImageBitmap(logo)
+                        } else {
+                            ivConnectingLogo.setImageResource(R.drawable.ic_sundaram_icon)
+                        }
+                        tvConnectingBrand.text = "Connecting to $brand..."
+                        tvStepRouter.text = if (state.stepRouterReady) {
+                            "✓ Finding your router (${state.routerIp})"
+                        } else {
+                            "• Finding your router..."
+                        }
+                        tvStepInternet.text = if (state.stepInternetReady) {
+                            "✓ Internet for the connection: ${state.internetPath}"
+                        } else {
+                            "• Selecting internet path (Wi-Fi / Mobile data)..."
+                        }
+                        tvStepServer.text = if (state.stepServerReady) {
+                            "✓ Connected to $brand"
+                        } else {
+                            "• Connecting to $brand..."
+                        }
+                    }
+                    TunnelPhase.ACTIVE -> {
+                        layoutActive.visibility = View.VISIBLE
+                        val brand = state.companyName.ifBlank { "Sundaram Broadband" }
+                        val logo = TunnelStateBus.activeBrandLogo
+                        if (logo != null) {
+                            ivActiveBrandLogo.setImageBitmap(logo)
+                        } else {
+                            ivActiveBrandLogo.setImageResource(R.drawable.ic_sundaram_icon)
+                        }
+                        tvActiveBrandTitle.text = "$brand can open your router"
+                        tvActivePath.text = state.internetPath
+                        tvActiveBytes.text = NetworkUtils.formatBytes(state.bytesUsed)
+                        renderActivityRows(llActivityLog, state.logs)
+                    }
+                    TunnelPhase.FINISHED, TunnelPhase.ERROR -> {
+                        layoutFinished.visibility = View.VISIBLE
+                        val brand = state.companyName.ifBlank { "Sundaram Broadband" }
+                        tvFinishReason.text = state.finishReason.ifBlank {
+                            "$brand can't reach your router any more."
+                        }
+                        renderActivityRows(llFinishedLogs, state.logs)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startCountdownTicker() {
+        lifecycleScope.launch {
+            while (true) {
+                val state = TunnelStateBus.state.value
+                if (state.phase == TunnelPhase.ACTIVE && state.expiresAtMs > 0L) {
+                    val remainingSec = ((state.expiresAtMs - System.currentTimeMillis()) / 1000L)
+                        .coerceAtLeast(0L)
+                    val mins = remainingSec / 60L
+                    val secs = remainingSec % 60L
+                    tvTimerRemaining.text = String.format(Locale.US, "%02d:%02d", mins, secs)
+                }
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun renderActivityRows(container: LinearLayout, logs: List<ActivityEntry>) {
+        container.removeAllViews()
+        if (logs.isEmpty()) {
+            val empty = TextView(this).apply {
+                text = "Waiting for technician to open your router..."
+                setTextColor(ContextCompat.getColor(context, R.color.text_secondary))
+                textSize = 13f
+            }
+            container.addView(empty)
+            return
+        }
+        for (entry in logs) {
+            val row = TextView(this).apply {
+                text = "${entry.timeLabel}   ${entry.message}"
+                setTextColor(ContextCompat.getColor(context, R.color.text_primary))
+                textSize = 13f
+                setPadding(0, 6, 0, 6)
+            }
+            container.addView(row)
+        }
+    }
+
+    private fun showLocationDisclosureDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("Show Connected Wi-Fi Name")
+            .setMessage(
+                "My Sundaram uses Android Location permission (\"While using the app\") only to read your connected Wi-Fi router's network name (SSID) for Connection Diagnostics and support session identification.\n\nWe never track, store, or share your GPS location with third parties."
+            )
+            .setPositiveButton("Continue") { _, _ ->
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
+            }
+            .setNegativeButton("Not Now", null)
+            .show()
+    }
+
+    private fun startDualNetworkHold() {
+        stopDualNetworkHold()
+
+        val cellReq = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
+        val cellCb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                heldCellularNetwork = network
+                scheduleDiagnosticsRefresh(350L)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                heldCellularNetwork = network
+                if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                    scheduleDiagnosticsRefresh(150L)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (heldCellularNetwork == network) {
+                    heldCellularNetwork = null
+                    scheduleDiagnosticsRefresh(250L)
+                }
+            }
+
+            override fun onUnavailable() {
+                heldCellularNetwork = null
+                scheduleDiagnosticsRefresh(250L)
+            }
+        }
+        dualCellCallback = cellCb
+        runCatching { connectivityManager.requestNetwork(cellReq, cellCb) }
+
+        val wifiReq = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
+        val wifiCb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                scheduleDiagnosticsRefresh(300L)
+            }
+
+            override fun onLost(network: Network) {
+                scheduleDiagnosticsRefresh(250L)
+            }
+        }
+        dualWifiCallback = wifiCb
+        runCatching { connectivityManager.requestNetwork(wifiReq, wifiCb) }
+    }
+
+    private fun stopDualNetworkHold() {
+        dualRefreshJob?.cancel()
+        dualRefreshJob = null
+        dualCellCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+        dualCellCallback = null
+        dualWifiCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+        dualWifiCallback = null
+        heldCellularNetwork = null
+    }
+
+    private fun scheduleDiagnosticsRefresh(delayMs: Long = 250L) {
+        dualRefreshJob?.cancel()
+        dualRefreshJob = lifecycleScope.launch {
+            delay(delayMs)
+            if (TunnelStateBus.state.value.phase == TunnelPhase.IDLE) {
+                refreshDiagnostics()
+            }
+        }
+    }
+
+    private fun openInternetSettingsPanel() {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+        } else {
+            Intent(Settings.ACTION_WIRELESS_SETTINGS)
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            runCatching { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+        }
+    }
+
+    private fun showDualNetworkHelpDialog() {
+        val diag = latestDiagnostics
+        val msg = buildString {
+            append("To let support log into your router (even when Wi-Fi has NO internet), BOTH connections must stay active:\n\n")
+            if (diag == null || !diag.wifiConnected) {
+                append("1. Connect your phone to the Wi-Fi router (even if it says 'No Internet').\n")
+            } else if (!NetworkUtils.isPrivateLanIp(diag.routerIp)) {
+                append("1. Waiting for valid Wi-Fi router IP (if a VPN is ON, pause it briefly).\n")
+            } else {
+                append("✓ Wi-Fi Router connected (${diag.routerIp}).\n")
+            }
+
+            if (diag == null || !diag.serverReachable) {
+                append("2. Turn ON Mobile Data while keeping Wi-Fi connected.\n")
+                append("3. If Android asks 'Wi-Fi has no internet', tap 'Keep Wi-Fi connection'.\n\n")
+                append("On Redmi/Realme/Vivo phones: if Mobile Data turns off automatically on Wi-Fi, enable 'Dual-channel acceleration' in Wi-Fi Settings or 'Mobile data always active' in Developer Options.")
+            } else {
+                append("✓ Internet path ready.")
+            }
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Keep Wi-Fi & Mobile Data Connected")
+            .setMessage(msg)
+            .setPositiveButton("Open Internet Settings") { _, _ ->
+                openInternetSettingsPanel()
+            }
+            .setNeutralButton("Reconnect Both") { _, _ ->
+                startDualNetworkHold()
+                scheduleDiagnosticsRefresh(500L)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun refreshDiagnostics() {
+        lifecycleScope.launch {
+            val diag = withContext(Dispatchers.IO) {
+                NetworkUtils.collectDiagnostics(this@MainActivity, heldCellularNetwork)
+            }
+            latestDiagnostics = diag
+            renderDiagnosticsSnapshot(diag)
+            val linkCode = pendingDeepLinkCode
+            if (linkCode != null && diag.canStartSupport && TunnelStateBus.state.value.phase == TunnelPhase.IDLE) {
+                pendingDeepLinkCode = null
+                showOtpBottomSheet(linkCode)
+            }
+        }
+    }
+
+    private fun renderDiagnosticsSnapshot(diag: DiagnosticsSnapshot) {
+        val strings = currentStrings()
+        tvWifiName.text = diag.wifiName
+        val wifiColorRes = when {
+            !diag.wifiConnected -> R.color.red_stop
+            diag.wifiName.startsWith("Tap to show") || diag.wifiName.startsWith("Turn On GPS") -> R.color.amber_warn
+            else -> R.color.text_primary
+        }
+        tvWifiName.setTextColor(ContextCompat.getColor(this, wifiColorRes))
+
+        if (diag.wifiConnected && diag.signalDbm != null) {
+            val bandPart = if (diag.bandLabel.isNotBlank()) " · ${diag.bandLabel}" else ""
+            val speedPart = diag.linkSpeedMbps?.let { " · $it Mbps" } ?: ""
+            tvSignalBand.text = "${diag.signalDbm} dBm (${diag.signalQuality})$bandPart$speedPart"
+            tvSignalBand.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (diag.signalDbm < -76) R.color.amber_warn else R.color.green_ok
+                )
+            )
+        } else {
+            tvSignalBand.text = if (diag.wifiConnected) diag.bandLabel.ifBlank { "--" } else "--"
+            tvSignalBand.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+        }
+
+        tvRouterGateway.text = diag.routerIp
+        tvRouterGateway.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (NetworkUtils.isPrivateLanIp(diag.routerIp)) R.color.text_primary else R.color.red_stop
+            )
+        )
+
+        if (diag.routerLatencyMs != null) {
+            tvGatewayPing.text = "${diag.routerLatencyMs} ms"
+            tvGatewayPing.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (diag.routerLatencyMs >= 100L) R.color.amber_warn else R.color.green_ok
+                )
+            )
+        } else {
+            tvGatewayPing.text = "Unreachable"
+            tvGatewayPing.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+        }
+
+        if (diag.packetLossPct != null) {
+            tvPacketLoss.text = "${diag.packetLossPct}%"
+            tvPacketLoss.setTextColor(
+                ContextCompat.getColor(
+                    this,
+                    if (diag.packetLossPct > 0) R.color.amber_warn else R.color.green_ok
+                )
+            )
+        } else {
+            tvPacketLoss.text = "--"
+            tvPacketLoss.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+        }
+
+        when {
+            diag.mobileDataConnected -> {
+                tvMobileDataStatus.text = "Connected (Active)"
+                tvMobileDataStatus.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+            }
+            diag.cellularInterfaceUp -> {
+                tvMobileDataStatus.text = "Data ON · Server Blocked"
+                tvMobileDataStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+            }
+            !diag.mobileDataEnabledSetting -> {
+                tvMobileDataStatus.text = "Off in Settings"
+                tvMobileDataStatus.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+            }
+            else -> {
+                tvMobileDataStatus.text = "Paused by Phone OS"
+                tvMobileDataStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+            }
+        }
+
+        tvInternetMode.text = when {
+            !diag.wifiConnected -> "No Wi-Fi"
+            diag.wifiHasInternet && diag.mobileDataConnected -> "Wi-Fi + Mobile Data Ready"
+            diag.wifiHasInternet -> "Wi-Fi (Online)"
+            diag.serverReachable -> "Wi-Fi (Local) + Mobile Data"
+            else -> "Mobile Data Needed"
+        }
+        tvInternetMode.setTextColor(
+            ContextCompat.getColor(
+                this,
+                if (diag.canStartSupport) R.color.green_ok else R.color.amber_warn
+            )
+        )
+
+        if (diag.canStartSupport) {
+            tvDualNetGateStatus.text = if (diag.wifiHasInternet) {
+                "✓ Ready: Wi-Fi (${diag.routerIp}) & Internet connected"
+            } else {
+                "✓ Ready: Offline Wi-Fi (${diag.routerIp}) + Mobile Data both active"
+            }
+            tvDualNetGateStatus.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+            layoutDualNetActions.visibility = View.GONE
+            btnStartRemoteLogin.text = strings.enterCodeBtn
+            btnStartRemoteLogin.backgroundTintList =
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.primary_blue))
+        } else {
+            layoutDualNetActions.visibility = View.VISIBLE
+            btnStartRemoteLogin.text = strings.connectBothFirstBtn
+            btnStartRemoteLogin.backgroundTintList =
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.border_subtle))
+
+            when {
+                !diag.wifiConnected -> {
+                    tvDualNetGateStatus.text = "1. Connect Wi-Fi (even with No Internet) & keep Mobile Data ON."
+                    tvDualNetGateStatus.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+                }
+                !NetworkUtils.isPrivateLanIp(diag.routerIp) -> {
+                    tvDualNetGateStatus.text = "Waiting for valid router IP (pause VPN if turned ON)."
+                    tvDualNetGateStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+                }
+                !diag.mobileDataEnabledSetting -> {
+                    tvDualNetGateStatus.text = "Wi-Fi has no internet & Mobile Data is OFF. Turn ON Mobile Data."
+                    tvDualNetGateStatus.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+                }
+                else -> {
+                    tvDualNetGateStatus.text = "Mobile Data paused while on offline Wi-Fi. Tap Reconnect or Internet Settings."
+                    tvDualNetGateStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+                }
+            }
+        }
+    }
+
+    private fun showOtpBottomSheet(prefillCode: String? = null) {
+        val sheet = BottomSheetDialog(this)
+        val view = LayoutInflater.from(this).inflate(R.layout.bottom_sheet_otp, null)
+        sheet.setContentView(view)
+
+        val boxes = listOf<EditText>(
+            view.findViewById(R.id.etOtp1),
+            view.findViewById(R.id.etOtp2),
+            view.findViewById(R.id.etOtp3),
+            view.findViewById(R.id.etOtp4),
+            view.findViewById(R.id.etOtp5),
+            view.findViewById(R.id.etOtp6)
+        )
+        wireOtpBoxes(boxes)
+        if (!prefillCode.isNullOrBlank() && Regex("^\\d{6}$").matches(prefillCode.trim())) {
+            val clean = prefillCode.trim()
+            clean.forEachIndexed { idx, ch ->
+                boxes[idx].setText(ch.toString())
+            }
+        }
+
+        val diag = latestDiagnostics
+        val wifiCheck = view.findViewById<TextView>(R.id.tvOtpWifiCheck)
+        val routerCheck = view.findViewById<TextView>(R.id.tvOtpRouterCheck)
+
+        if (diag != null && diag.wifiConnected) {
+            wifiCheck.text = "✓ Wi-Fi: ${diag.wifiName}"
+            wifiCheck.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+        } else {
+            wifiCheck.text = "✕ Wi-Fi: Not connected"
+            wifiCheck.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+        }
+
+        if (diag != null && NetworkUtils.isPrivateLanIp(diag.routerIp)) {
+            routerCheck.text = "✓ Your router: ${diag.routerIp}"
+            routerCheck.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+        } else {
+            routerCheck.text = "• Your router: Detecting on connect"
+            routerCheck.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+        }
+
+        val btnContinue = view.findViewById<MaterialButton>(R.id.btnOtpContinue)
+        val btnCancel = view.findViewById<MaterialButton>(R.id.btnOtpCancel)
+
+        btnCancel.setOnClickListener { sheet.dismiss() }
+        btnContinue.setOnClickListener {
+            val code = boxes.joinToString("") { it.text.toString().trim() }
+            if (!Regex("^\\d{6}$").matches(code)) {
+                Toast.makeText(this, "Enter the 6-digit support code", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            btnContinue.isEnabled = false
+            btnContinue.text = "Checking code..."
+
+            lifecycleScope.launch {
+                val validation = validateCodeWithServer(code)
+                if (validation == null || !validation.optBoolean("valid", false)) {
+                    btnContinue.isEnabled = true
+                    btnContinue.text = "Continue"
+                    val msg = validation?.optString("error")?.takeIf { it.isNotBlank() }
+                        ?: "Support server unreachable. Check Mobile Data / Wi-Fi."
+                    Toast.makeText(
+                        this@MainActivity,
+                        msg,
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@launch
+                }
+
+                val companyName = validation.optString("companyName")
+                    .ifBlank { validation.optString("ispName", "Sundaram Broadband") }
+                    .ifBlank { "Sundaram Broadband" }
+                val durationMinutes = validation.optInt("durationMinutes", 30).coerceIn(5, 180)
+                val hasCustomLogo = validation.optBoolean("hasCustomLogo", false)
+                val logoBitmap = if (hasCustomLogo) fetchBrandLogo(code) else null
+                applyServerBrandingJson(validation)
+
+                btnContinue.isEnabled = true
+                btnContinue.text = "Continue"
+
+                TunnelStateBus.activeBrandLogo = logoBitmap
+                sheet.dismiss()
+                showConsentDialog(code, companyName, durationMinutes, logoBitmap)
+            }
+        }
+
+        sheet.show()
+        boxes.first().requestFocus()
+    }
+
+    private fun wireOtpBoxes(boxes: List<EditText>) {
+        boxes.forEachIndexed { idx, editText ->
+            editText.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val txt = s?.toString() ?: ""
+                    if (idx == 0 && txt.length > 1) {
+                        val digits = txt.filter { it.isDigit() }.take(6)
+                        digits.forEachIndexed { dIdx, ch ->
+                            boxes[dIdx].setText(ch.toString())
+                        }
+                        boxes[(digits.length - 1).coerceIn(0, 5)].setSelection(1)
+                        return
+                    }
+                    if (txt.length == 1 && idx < boxes.lastIndex) {
+                        boxes[idx + 1].requestFocus()
+                    }
+                }
+            })
+
+            editText.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_DEL &&
+                    event.action == KeyEvent.ACTION_DOWN &&
+                    editText.text.isEmpty() &&
+                    idx > 0
+                ) {
+                    boxes[idx - 1].requestFocus()
+                    boxes[idx - 1].text.clear()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    private fun buildServerClients(): List<OkHttpClient> {
+        val wifiNet = NetworkUtils.findActiveWifiNetwork(connectivityManager)
+        val cellNet = heldCellularNetwork ?: NetworkUtils.findActiveCellularNetwork(connectivityManager)
+        val wifiValidated = wifiNet != null &&
+            connectivityManager.getNetworkCapabilities(wifiNet)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+
+        return buildList {
+            if (wifiValidated && wifiNet != null) {
+                add(
+                    EndpointVault.buildServerClient(
+                        network = wifiNet,
+                        connectTimeoutMs = 3500L,
+                        readTimeoutMs = 4500L
+                    )
+                )
+            }
+            if (cellNet != null) {
+                add(
+                    EndpointVault.buildServerClient(
+                        network = cellNet,
+                        connectTimeoutMs = 4500L,
+                        readTimeoutMs = 5500L
+                    )
+                )
+            }
+            add(defaultHttpClient)
+            if (!wifiValidated && wifiNet != null) {
+                add(
+                    EndpointVault.buildServerClient(
+                        network = wifiNet,
+                        connectTimeoutMs = 2500L,
+                        readTimeoutMs = 3000L
+                    )
+                )
+            }
+        }
+    }
+
+    private suspend fun validateCodeWithServer(code: String): JSONObject? =
+        withContext(Dispatchers.IO) {
+            val baseUrl = EndpointVault.httpsBaseUrl()
+            for (client in buildServerClients()) {
+                try {
+                    val req = Request.Builder()
+                        .url("$baseUrl/api/tunnel/validate/$code")
+                        .get()
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string() ?: return@use
+                        if (resp.isSuccessful) {
+                            return@withContext JSONObject(body)
+                        }
+                        if (resp.code == 404 || resp.code == 429) {
+                            return@withContext runCatching { JSONObject(body) }.getOrNull()
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Try fallback interface
+                }
+            }
+            null
+        }
+
+    private suspend fun fetchBrandLogo(code: String): Bitmap? =
+        withContext(Dispatchers.IO) {
+            val baseUrl = EndpointVault.httpsBaseUrl()
+            for (client in buildServerClients()) {
+                try {
+                    val req = Request.Builder()
+                        .url("$baseUrl/api/branding/logo/$code")
+                        .get()
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val bytes = resp.body?.bytes() ?: return@use
+                            if (bytes.isNotEmpty() && bytes.size <= 512 * 1024) {
+                                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                                if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+                                    bounds.outWidth > 1024 || bounds.outHeight > 1024
+                                ) {
+                                    return@use
+                                }
+                                return@withContext BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Ignore logo fetch failures and fall back to default icon
+                }
+            }
+            null
+        }
+
+    private fun showConsentDialog(
+        code: String,
+        companyName: String,
+        durationMinutes: Int,
+        logoBitmap: Bitmap?
+    ) {
+        val dialog = BottomSheetDialog(this)
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_consent, null)
+        dialog.setContentView(view)
+
+        val ivLogo = view.findViewById<ImageView>(R.id.ivConsentBrandLogo)
+        if (logoBitmap != null) {
+            ivLogo.setImageBitmap(logoBitmap)
+        } else {
+            ivLogo.setImageResource(R.drawable.ic_sundaram_icon)
+        }
+        view.findViewById<TextView>(R.id.tvConsentBrandName).text = companyName
+
+        val routerIp = latestDiagnostics?.routerIp?.takeIf { NetworkUtils.isPrivateLanIp(it) } ?: "192.168.0.1"
+        view.findViewById<TextView>(R.id.tvConsentBullet1).text =
+            "✓  They can open your router's settings page ($routerIp) and change Wi-Fi name, password or channel."
+        view.findViewById<TextView>(R.id.tvConsentDuration).text =
+            "⏱  It ends by itself after $durationMinutes minutes. You can stop it any time."
+
+        val btnAllow = view.findViewById<MaterialButton>(R.id.btnConsentAllow)
+        btnAllow.text = "Allow for $durationMinutes minutes"
+
+        view.findViewById<View>(R.id.btnConsentPrivacy).setOnClickListener {
+            showPrivacyPolicyDialog()
+        }
+        btnAllow.setOnClickListener {
+            dialog.dismiss()
+            startTunnelService(code, companyName)
+        }
+        view.findViewById<View>(R.id.btnConsentDeny).setOnClickListener {
+            dialog.dismiss()
+        }
+        dialog.show()
+    }
+
+    private fun showPrivacyPolicyDialog() {
+        val policyText = """
+            My Sundaram — Privacy Policy
+            Platform: Sundaram Broadband White-Label Remote Support
+
+            1. User Consent Only
+            Remote router support begins only when you enter a 6-digit support code and tap "Allow".
+
+            2. What Is Processed
+            Only your local router gateway IP (e.g. 192.168.0.1), Wi-Fi connection status, Wi-Fi radio signal quality/band (dBm), optional on-device Wi-Fi name (SSID), device model, and temporary router page requests are forwarded during the active session.
+
+            3. Location Permission Usage (SSID Only)
+            If granted, Android Location permission ("While using the app") is used exclusively on your device to display your connected Wi-Fi router name (SSID) on the Diagnostics card. Your GPS coordinates are never stored, tracked, or sent to any server.
+
+            4. Optional Router / ONU Light Photo
+            Only when you explicitly tap "Send Router / ONU Light Photo" and take or pick a photo during an active support session is that compressed image sent temporarily in RAM for troubleshooting. Other gallery files are never touched.
+
+            5. Private Data Is Never Accessed
+            My Sundaram never accesses or transmits your files, messages, contacts, or unrelated devices on your Wi-Fi network.
+
+            6. Automatic Expiry & Control
+            Sessions expire automatically when the timer finishes or immediately when you tap "Stop now".
+        """.trimIndent()
+
+        AlertDialog.Builder(this)
+            .setTitle(currentStrings().privacyPolicy)
+            .setMessage(policyText)
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
+    private fun currentStrings(): AppStrings.Bundle = AppStrings.forLang(currentLang)
+
+    private fun loadSavedPreferences() {
+        val prefs = getSharedPreferences("sundaram_prefs", MODE_PRIVATE)
+        currentLang = AppStrings.normalizeLang(prefs.getString("app_lang", AppStrings.LANG_EN))
+        brandCompanyName = prefs.getString("brand_company", brandCompanyName) ?: brandCompanyName
+        brandSupportPhone = prefs.getString("brand_phone", brandSupportPhone) ?: brandSupportPhone
+        brandSupportWhatsapp = prefs.getString("brand_whatsapp", brandSupportWhatsapp) ?: brandSupportWhatsapp
+        brandSpeedtestUrl = prefs.getString("brand_speedtest", brandSpeedtestUrl) ?: brandSpeedtestUrl
+        brandSelfcareUrl = prefs.getString("brand_selfcare", brandSelfcareUrl) ?: brandSelfcareUrl
+        brandPlansUrl = prefs.getString("brand_plans", brandPlansUrl) ?: brandPlansUrl
+        brandTvOttUrl = prefs.getString("brand_tv", brandTvOttUrl) ?: brandTvOttUrl
+        brandNoticeBanner = prefs.getString("brand_notice", "") ?: ""
+    }
+
+    private fun applyServerBrandingJson(obj: JSONObject) {
+        val company = obj.optString("companyName").trim()
+        if (company.isNotBlank()) brandCompanyName = company
+
+        val phone = obj.optString("supportPhone").trim()
+        if (phone.isNotBlank()) brandSupportPhone = phone
+
+        val wa = obj.optString("supportWhatsapp").filter { it.isDigit() }
+        if (wa.length >= 10) brandSupportWhatsapp = wa
+
+        val st = obj.optString("speedtestUrl").trim()
+        if (WebPortalActivity.isAllowedHttpsUrl(st)) brandSpeedtestUrl = st
+
+        val sc = obj.optString("selfcareUrl").trim()
+        if (WebPortalActivity.isAllowedHttpsUrl(sc)) brandSelfcareUrl = sc
+
+        val pl = obj.optString("plansUrl").trim()
+        if (WebPortalActivity.isAllowedHttpsUrl(pl)) brandPlansUrl = pl
+
+        val tv = obj.optString("tvOttUrl").trim()
+        if (WebPortalActivity.isAllowedHttpsUrl(tv)) brandTvOttUrl = tv
+
+        if (obj.has("noticeBanner")) {
+            brandNoticeBanner = obj.optString("noticeBanner", "").trim()
+        }
+
+        getSharedPreferences("sundaram_prefs", MODE_PRIVATE)
+            .edit()
+            .putString("brand_company", brandCompanyName)
+            .putString("brand_phone", brandSupportPhone)
+            .putString("brand_whatsapp", brandSupportWhatsapp)
+            .putString("brand_speedtest", brandSpeedtestUrl)
+            .putString("brand_selfcare", brandSelfcareUrl)
+            .putString("brand_plans", brandPlansUrl)
+            .putString("brand_tv", brandTvOttUrl)
+            .putString("brand_notice", brandNoticeBanner)
+            .apply()
+
+        runOnUiThread { applyBrandingAndLanguageUi() }
+    }
+
+    private fun applyBrandingAndLanguageUi() {
+        val s = currentStrings()
+        btnLangToggle.text = "${s.toggleLabel} ▾"
+        tvServerHint.text = if (brandCompanyName.isNotBlank() && brandCompanyName != "Sundaram Broadband") {
+            "$brandCompanyName Remote Support"
+        } else {
+            s.headerSubtitleDefault
+        }
+
+        if (brandNoticeBanner.isNotBlank()) {
+            cardNoticeBanner.visibility = View.VISIBLE
+            tvNoticeBannerText.text = "${s.noticePrefix}: $brandNoticeBanner"
+        } else {
+            cardNoticeBanner.visibility = View.GONE
+        }
+
+        tvHeroTitle.text = s.heroTitle
+        tvHeroDesc.text = s.heroDesc
+        tvDiagTitle.text = s.diagTitle
+        btnRefreshDiagnostics.text = s.btnRefresh
+        tvLabelWifiNetwork.text = s.labelWifiNetwork
+        tvLabelWifiSignal.text = s.labelWifiSignal
+        tvLabelGateway.text = s.labelGateway
+        tvLabelPing.text = s.labelPing
+        tvLabelPacketLoss.text = s.labelPacketLoss
+        tvLabelMobileData.text = s.labelMobileData
+        tvLabelInternetPath.text = s.labelInternetPath
+        btnRetryDualNet.text = s.btnReconnectBoth
+
+        tvToolsTitle.text = s.toolsTitle
+        btnToolSpeedtest.text = s.toolSpeedtest
+        btnToolSelfcare.text = s.toolSelfcare
+        btnToolWhatsapp.text = s.toolWhatsapp
+        btnToolTroubleshooter.text = s.toolTroubleshooter
+        btnToolPlans.text = s.toolPlans
+        btnToolTv.text = s.toolTvOtt
+        btnToolCall.text = if (brandSupportPhone == "+919932978787") s.toolCallSupport else "Call $brandSupportPhone"
+        btnToolReferral.text = s.toolNewConnection
+        tvFooterTip.text = s.footerTip
+        btnPrivacyHome.text = s.privacyPolicy
+        btnSendRouterPhoto.text = s.btnSendOnuPhoto
+        tvPhotoHint.text = s.noRouterPhotoHint
+        btnStopNow.text = s.btnStopDisconnect
+    }
+
+    private fun fetchAppConfig() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val baseUrl = EndpointVault.httpsBaseUrl()
+            for (client in buildServerClients()) {
+                try {
+                    val req = Request.Builder()
+                        .url("$baseUrl/api/app-config")
+                        .get()
+                        .build()
+                    val payload = client.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) resp.body?.string() else null
+                    }
+                    if (!payload.isNullOrBlank()) {
+                        val json = JSONObject(payload)
+                        val branding = json.optJSONObject("branding")
+                        if (branding != null) {
+                            appConfigFetchedOnce = true
+                            applyServerBrandingJson(branding)
+                            return@launch
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun extractDeepLinkCode(incomingIntent: Intent?) {
+        val data = incomingIntent?.data ?: return
+        val scheme = data.scheme?.lowercase()
+        val host = data.host?.lowercase()
+        if (scheme == "mysundaram" && host == "open") {
+            val code = data.getQueryParameter("code")?.trim().orEmpty()
+            if (Regex("^\\d{6}$").matches(code)) {
+                if (TunnelStateBus.state.value.phase == TunnelPhase.IDLE) {
+                    if (latestDiagnostics?.canStartSupport == true) {
+                        pendingDeepLinkCode = null
+                        showOtpBottomSheet(code)
+                    } else {
+                        pendingDeepLinkCode = code
+                        refreshDiagnostics()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildDiagnosticsMessage(includeAdvice: Boolean): String {
+        val diag = latestDiagnostics
+        return if (diag == null) {
+            "App: My Sundaram ($brandCompanyName)\nStatus: Checking Wi-Fi diagnostics..."
+        } else {
+            buildString {
+                append("Support Diagnostics — $brandCompanyName\n")
+                append(NetworkUtils.buildTroubleshootReport(diag))
+                if (includeAdvice) {
+                    append("\nDevice: ${NetworkUtils.deviceDisplayName()}")
+                }
+            }
+        }
+    }
+
+    private fun openWhatsAppWithText(message: String) {
+        val digits = brandSupportWhatsapp.filter { it.isDigit() }.ifBlank { "919932978787" }
+        val encoded = URLEncoder.encode(message, "UTF-8")
+        val uri = Uri.parse("https://api.whatsapp.com/send?phone=$digits&text=$encoded")
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+            .onFailure { Toast.makeText(this, "No browser or WhatsApp app found", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun openWhatsAppDiagnostics() {
+        openWhatsAppWithText(buildDiagnosticsMessage(includeAdvice = true))
+    }
+
+    private fun openWhatsAppNewConnection() {
+        val msg = "Hello $brandCompanyName team, I would like to inquire about a new broadband fiber connection or plan upgrade / refer a friend."
+        openWhatsAppWithText(msg)
+    }
+
+    private fun callSupportPhone() {
+        val tel = brandSupportPhone.filter { it.isDigit() || it == '+' }.ifBlank { "+919932978787" }
+        runCatching { startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$tel"))) }
+            .onFailure { Toast.makeText(this, "Phone dialer unavailable", Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun runAutoTroubleshooter() {
+        val s = currentStrings()
+        btnToolTroubleshooter.isEnabled = false
+        lifecycleScope.launch {
+            val fresh = withContext(Dispatchers.IO) {
+                NetworkUtils.collectDiagnostics(this@MainActivity, heldCellularNetwork)
+            }
+            latestDiagnostics = fresh
+            renderDiagnosticsSnapshot(fresh)
+            btnToolTroubleshooter.isEnabled = true
+
+            val report = NetworkUtils.buildTroubleshootReport(fresh)
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle(s.troubleshootTitle)
+                .setMessage(report)
+                .setNeutralButton(s.toolWhatsapp) { _, _ ->
+                    openWhatsAppDiagnostics()
+                }
+                .setPositiveButton(s.troubleshootOk, null)
+                .show()
+        }
+    }
+
+    private fun showPhotoPickerChooser() {
+        val s = currentStrings()
+        val options = arrayOf(s.photoOptionCamera, s.photoOptionGallery)
+        AlertDialog.Builder(this)
+            .setTitle(s.photoPickerTitle)
+            .setItems(options) { _, which ->
+                if (which == 0) {
+                    runCatching { cameraPreviewLauncher.launch(null) }
+                        .onFailure { Toast.makeText(this, "Camera unavailable on this device", Toast.LENGTH_SHORT).show() }
+                } else {
+                    runCatching { galleryPickerLauncher.launch("image/*") }
+                        .onFailure { Toast.makeText(this, "Gallery unavailable", Toast.LENGTH_SHORT).show() }
+                }
+            }
+            .setNegativeButton(s.btnCancelConnect, null)
+            .show()
+    }
+
+    private fun decodeAndUploadRouterUri(uri: Uri) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val decoded = try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, bounds)
+                }
+                var sample = 1
+                while (bounds.outWidth / sample > 1280 || bounds.outHeight / sample > 1280) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, opts)
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (decoded == null) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(this@MainActivity, currentStrings().photoFailedToast, Toast.LENGTH_SHORT).show()
+                }
+                return@launch
+            }
+            uploadRouterBitmap(decoded, "ONU / Router Photo")
+        }
+    }
+
+    private fun uploadRouterBitmap(sourceBitmap: Bitmap, caption: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val encodedB64 = try {
+                val maxSide = maxOf(sourceBitmap.width, sourceBitmap.height).coerceAtLeast(1)
+                val scaled = if (maxSide > 640) {
+                    val scale = 640f / maxSide
+                    Bitmap.createScaledBitmap(
+                        sourceBitmap,
+                        (sourceBitmap.width * scale).toInt().coerceAtLeast(1),
+                        (sourceBitmap.height * scale).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else {
+                    sourceBitmap
+                }
+                var outBytes = ByteArray(0)
+                for (q in listOf(80, 62, 45)) {
+                    val baos = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, q, baos)
+                    outBytes = baos.toByteArray()
+                    if (outBytes.size <= 420_000) break
+                }
+                if (outBytes.isNotEmpty() && outBytes.size <= 500_000) {
+                    Base64.encodeToString(outBytes, Base64.NO_WRAP)
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+
+            withContext(Dispatchers.Main) {
+                if (encodedB64.isNullOrBlank()) {
+                    Toast.makeText(this@MainActivity, currentStrings().photoFailedToast, Toast.LENGTH_SHORT).show()
+                    return@withContext
+                }
+                val intent = Intent(this@MainActivity, TunnelService::class.java).apply {
+                    action = TunnelService.ACTION_SEND_PHOTO
+                    putExtra(TunnelService.EXTRA_PHOTO_B64, encodedB64)
+                    putExtra(TunnelService.EXTRA_PHOTO_CAPTION, caption)
+                }
+                runCatching { startService(intent) }
+                Toast.makeText(this@MainActivity, currentStrings().photoSentToast, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun startTunnelService(code: String, companyName: String) {
+        val intent = Intent(this, TunnelService::class.java).apply {
+            action = TunnelService.ACTION_START
+            putExtra(TunnelService.EXTRA_CODE, code)
+            putExtra(TunnelService.EXTRA_COMPANY_NAME, companyName)
+        }
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun stopTunnelService() {
+        val intent = Intent(this, TunnelService::class.java).apply {
+            action = TunnelService.ACTION_STOP
+        }
+        startService(intent)
+    }
+}

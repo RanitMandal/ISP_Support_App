@@ -1,0 +1,1140 @@
+const { describe, it, after } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const WebSocket = require('ws');
+
+const { createAppServer } = require('../src/index');
+const { AuthManager } = require('../src/auth');
+const { SessionStore } = require('../src/sessionStore');
+
+async function startTestServer(options = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-auth-test-'));
+  const auth = new AuthManager({
+    dataDir: tmpDir,
+    defaultAdminUser: 'admin',
+    defaultAdminPass: 'sundaram@2026',
+  });
+  const store = new SessionStore({ durationMinutes: options.durationMinutes || 30 });
+  const { server, store: activeStore } = createAppServer({
+    store,
+    auth,
+    wildcardDomain: options.wildcardDomain || '',
+    publicProtocol: options.publicProtocol || 'http',
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  return {
+    server,
+    store: activeStore,
+    auth,
+    tmpDir,
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    wsBaseUrl: `ws://127.0.0.1:${addr.port}`,
+    port: addr.port,
+  };
+}
+
+async function loginAsStaff(baseUrl, username = 'admin', password = 'sundaram@2026') {
+  const res = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  assert.equal(res.status, 200);
+  const cookies = res.headers.getSetCookie
+    ? res.headers.getSetCookie()
+    : [res.headers.get('set-cookie')];
+  const sessionCookie = cookies.find((c) => c && c.startsWith('sb_staff_session='));
+  assert.ok(sessionCookie);
+  return sessionCookie.split(';')[0];
+}
+
+describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
+  const cleanups = [];
+
+  after(async () => {
+    for (const fn of cleanups) {
+      await fn();
+    }
+  });
+
+  function registerCleanup(ctx, extraClose) {
+    cleanups.push(async () => {
+      ctx.store.stop();
+      await new Promise((r) => ctx.server.close(r));
+      if (extraClose) await extraClose();
+      fs.rmSync(ctx.tmpDir, { recursive: true, force: true });
+    });
+  }
+
+  it('blocks unauthenticated access to panel, API, WS, and router links while serving login page and health', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const healthRes = await fetch(`${ctx.baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const health = await healthRes.json();
+    assert.equal(health.ok, true);
+    assert.equal(health.ispName, 'Sundaram Broadband');
+    assert.equal(health.lanIps, undefined);
+
+    const panelRedirect = await fetch(`${ctx.baseUrl}/panel/remote`, { redirect: 'manual' });
+    assert.equal(panelRedirect.status, 302);
+    assert.match(panelRedirect.headers.get('location'), /^\/panel\/login\.html/);
+
+    const loginPageRes = await fetch(`${ctx.baseUrl}/panel/login.html`);
+    assert.equal(loginPageRes.status, 200);
+    assert.match(await loginPageRes.text(), /Staff Support Login/);
+
+    const privacyRes = await fetch(`${ctx.baseUrl}/privacy`);
+    assert.equal(privacyRes.status, 200);
+    assert.match(await privacyRes.text(), /Privacy Policy — My Sundaram/);
+
+    const unauthSessions = await fetch(`${ctx.baseUrl}/api/sessions`);
+    assert.equal(unauthSessions.status, 401);
+
+    const unauthWs = new WebSocket(`${ctx.wsBaseUrl}/ws/panel`);
+    await new Promise((resolve) => {
+      unauthWs.on('unexpected-response', (_req, res) => {
+        assert.equal(res.statusCode, 401);
+        resolve();
+      });
+      unauthWs.on('error', () => resolve());
+    });
+  });
+
+  it('supports login, technician user creation, and password change', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const adminCookie = await loginAsStaff(ctx.baseUrl);
+
+    const panelRes = await fetch(`${ctx.baseUrl}/panel/remote`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(panelRes.status, 200);
+    assert.match(await panelRes.text(), /Sundaram Broadband/);
+
+    // Admin creates technician account
+    const createTechRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ username: 'tech1', password: 'techpass123', role: 'tech' }),
+    });
+    assert.equal(createTechRes.status, 201);
+
+    // Technician logs in and cannot access /api/users (403)
+    const techCookie = await loginAsStaff(ctx.baseUrl, 'tech1', 'techpass123');
+    const techUsersRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      headers: { Cookie: techCookie },
+    });
+    assert.equal(techUsersRes.status, 403);
+
+    // Technician changes own password
+    const pwRes = await fetch(`${ctx.baseUrl}/api/auth/password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: techCookie },
+      body: JSON.stringify({ currentPassword: 'techpass123', newPassword: 'newpass456' }),
+    });
+    assert.equal(pwRes.status, 200);
+    await loginAsStaff(ctx.baseUrl, 'tech1', 'newpass456');
+  });
+
+  it('creates 6-digit code, connects phone tunnel, proxies router HTTP with cookie/redirect rewriting and logs activity', async () => {
+    const fakeRouter = http.createServer((req, res) => {
+      if (req.url === '/') {
+        res.statusCode = 302;
+        res.setHeader('Location', '/login.html');
+        return res.end();
+      }
+      if (req.url === '/login.html') {
+        res.setHeader('Content-Type', 'text/html');
+        return res.end('<html><head><link rel="stylesheet" href="/style.css"></head><body><h1>Mock Router</h1><form action="/dologin" method="POST"></form></body></html>');
+      }
+      if (req.url === '/dologin' && req.method === 'POST') {
+        res.setHeader('Set-Cookie', 'router_sid=abc123; Path=/; HttpOnly');
+        res.statusCode = 302;
+        res.setHeader('Location', '/wireless.html');
+        return res.end();
+      }
+      if (req.url === '/wireless.html') {
+        assert.match(req.headers.cookie || '', /router_sid=abc123/);
+        res.setHeader('Content-Type', 'text/html');
+        return res.end('<html><body>SSID: GenByte 2G</body></html>');
+      }
+      res.statusCode = 404;
+      res.end('Not found');
+    });
+    await new Promise((resolve) => fakeRouter.listen(0, '127.0.0.1', resolve));
+    const routerPort = fakeRouter.address().port;
+
+    const ctx = await startTestServer();
+    registerCleanup(ctx, () => new Promise((r) => fakeRouter.close(r)));
+
+    const staffCookie = await loginAsStaff(ctx.baseUrl);
+
+    const createRes = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ customerName: 'Karim Mia', customerId: 'ID 2041' }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.match(created.code, /^\d{6}$/);
+    assert.equal(created.createdBy, 'admin');
+
+    // Public customer app validates code without staff login and receives minimal payload (no URL/customer leak)
+    const valRes = await fetch(`${ctx.baseUrl}/api/tunnel/validate/${created.code}`);
+    assert.equal(valRes.status, 200);
+    const valJson = await valRes.json();
+    assert.equal(valJson.valid, true);
+    assert.equal(valJson.shareUrl, undefined);
+    assert.equal(valJson.customerName, undefined);
+
+    const phoneWs = new WebSocket(
+      `${ctx.wsBaseUrl}/ws/phone?code=${created.code}&device=Samsung%20A34&wifi=GenByte%202G&routerIp=127.0.0.1&path=Mobile%20data`
+    );
+
+    const receivedLogs = [];
+    await new Promise((resolve, reject) => {
+      phoneWs.on('error', reject);
+      phoneWs.on('message', async (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') {
+          resolve();
+        } else if (msg.type === 'activity_log') {
+          receivedLogs.push(msg.entry.message);
+        } else if (msg.type === 'http_request') {
+          const reqHeaders = { ...(msg.headers || {}) };
+          delete reqHeaders.host;
+          delete reqHeaders['content-length'];
+          const upstream = await fetch(`http://127.0.0.1:${routerPort}${msg.path}`, {
+            method: msg.method,
+            headers: reqHeaders,
+            body:
+              msg.method !== 'GET' && msg.method !== 'HEAD' && msg.bodyBase64
+                ? Buffer.from(msg.bodyBase64, 'base64')
+                : undefined,
+            redirect: 'manual',
+          });
+          const bodyBuf = Buffer.from(await upstream.arrayBuffer());
+          const outHeaders = {};
+          upstream.headers.forEach((v, k) => {
+            if (!['content-encoding', 'content-length', 'transfer-encoding'].includes(k)) {
+              outHeaders[k] = v;
+            }
+          });
+          phoneWs.send(
+            JSON.stringify({
+              type: 'http_response',
+              reqId: msg.reqId,
+              status: upstream.status,
+              headers: outHeaders,
+              bodyBase64: bodyBuf.toString('base64'),
+            })
+          );
+        }
+      });
+    });
+
+    // Unauthenticated visitor cannot open router tunnel link
+    const blockedRouter = await fetch(`${ctx.baseUrl}/r/${created.code}/`, { redirect: 'manual' });
+    assert.equal(blockedRouter.status, 302);
+    assert.match(blockedRouter.headers.get('location'), /^\/panel\/login\.html/);
+
+    // Authenticated technician opens router
+    const rootRes = await fetch(`${ctx.baseUrl}/r/${created.code}/`, {
+      headers: { Cookie: staffCookie },
+      redirect: 'manual',
+    });
+    assert.equal(rootRes.status, 302);
+    assert.equal(rootRes.headers.get('location'), `/r/${created.code}/login.html`);
+
+    const loginPageRes = await fetch(`${ctx.baseUrl}/r/${created.code}/login.html`, {
+      headers: { Cookie: staffCookie },
+    });
+    assert.equal(loginPageRes.status, 200);
+    const loginHtml = await loginPageRes.text();
+    assert.match(loginHtml, new RegExp(`href="/r/${created.code}/style\\.css"`));
+
+    const loginPostRes = await fetch(`${ctx.baseUrl}/r/${created.code}/dologin`, {
+      method: 'POST',
+      headers: { Cookie: staffCookie },
+      redirect: 'manual',
+    });
+    assert.equal(loginPostRes.status, 302);
+    const setCookies = loginPostRes.headers.getSetCookie
+      ? loginPostRes.headers.getSetCookie()
+      : [loginPostRes.headers.get('set-cookie')];
+    const routerCookie = setCookies.find((c) => c.includes('router_sid=abc123'));
+    assert.ok(routerCookie);
+    assert.match(routerCookie, /Path=\//);
+
+    const wifiRes = await fetch(`${ctx.baseUrl}/r/${created.code}/wireless.html`, {
+      headers: { Cookie: `${staffCookie}; router_sid=abc123` },
+    });
+    assert.equal(wifiRes.status, 200);
+    assert.match(await wifiRes.text(), /SSID: GenByte 2G/);
+
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(receivedLogs.includes("Opened your router's login page"));
+    assert.ok(receivedLogs.includes('Logged in to the router'));
+    assert.ok(receivedLogs.includes('Looked at Wi-Fi settings'));
+
+    const endRes = await fetch(`${ctx.baseUrl}/api/sessions/${created.code}/end`, {
+      method: 'POST',
+      headers: { Cookie: staffCookie },
+    });
+    assert.equal(endRes.status, 200);
+    phoneWs.close();
+  });
+
+  it('forwards router /api/* fallback POST bodies, strips CSP, and rewrites unquoted HTML attributes', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const staffCookie = await loginAsStaff(ctx.baseUrl);
+
+    const createRes = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ customerName: 'Router API Test' }),
+    });
+    const created = await createRes.json();
+
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'http_request') {
+          if (msg.path === '/tabs.html') {
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: {
+                  'content-type': 'text/html',
+                  'content-security-policy': "script-src 'self'",
+                  'x-frame-options': 'DENY',
+                },
+                bodyBase64: Buffer.from(
+                  '<html><head><style>.tab{background:url(/img/t.png)}</style></head><body><script src=/js/tabs.js></script></body></html>'
+                ).toString('base64'),
+              })
+            );
+          } else {
+            const reqBody = Buffer.from(msg.bodyBase64 || '', 'base64').toString('utf8');
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                bodyBase64: Buffer.from(JSON.stringify({ path: msg.path, body: reqBody })).toString('base64'),
+              })
+            );
+          }
+        }
+      });
+    });
+
+    const tabsRes = await fetch(`${ctx.baseUrl}/r/${created.code}/tabs.html`, {
+      headers: { Cookie: staffCookie },
+    });
+    assert.equal(tabsRes.status, 200);
+    assert.equal(tabsRes.headers.get('content-security-policy'), null);
+    assert.equal(tabsRes.headers.get('x-frame-options'), null);
+    const tabsHtml = await tabsRes.text();
+    assert.match(tabsHtml, new RegExp(`src=/r/${created.code}/js/tabs\\.js`));
+    assert.match(tabsHtml, new RegExp(`url\\(/r/${created.code}/img/t\\.png\\)`));
+
+    const apiFallbackRes = await fetch(`${ctx.baseUrl}/api/wlan/save`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: staffCookie,
+        Referer: `${ctx.baseUrl}/r/${created.code}/tabs.html`,
+      },
+      body: '{"ssid":"Sundaram5G"}',
+    });
+    assert.equal(apiFallbackRes.status, 200);
+    const echo = await apiFallbackRes.json();
+    assert.equal(echo.path, '/api/wlan/save');
+    assert.equal(echo.body, '{"ssid":"Sundaram5G"}');
+
+    phoneWs.close();
+  });
+
+  it('supports wildcard subdomain routing without path prefix when authenticated', async () => {
+    const ctx = await startTestServer({ wildcardDomain: 'sundaram.test' });
+    registerCleanup(ctx);
+
+    const staffCookie = await loginAsStaff(ctx.baseUrl);
+
+    const createRes = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ customerName: 'Rohan' }),
+    });
+    const created = await createRes.json();
+
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'http_request') {
+          phoneWs.send(
+            JSON.stringify({
+              type: 'http_response',
+              reqId: msg.reqId,
+              status: 200,
+              headers: { 'content-type': 'text/plain' },
+              bodyBase64: Buffer.from(`proxied:${msg.path}`).toString('base64'),
+            })
+          );
+        }
+      });
+    });
+
+    const subRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: ctx.port,
+          path: '/status.json',
+          method: 'GET',
+          headers: {
+            Host: `${created.slug}.sundaram.test`,
+            Cookie: staffCookie,
+          },
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(subRes.status, 200);
+    assert.equal(subRes.body, 'proxied:/status.json');
+    phoneWs.close();
+  });
+
+  it('enforces partner/technician credit balance (1 credit = 1 code), ledger history, suspension, and tenant isolation', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const adminCookie = await loginAsStaff(ctx.baseUrl);
+
+    // 1. Admin creates partner1 (2 credits) and partner2 (1 credit)
+    const p1Create = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        username: 'partner1',
+        displayName: 'Exord Online',
+        password: 'p1pass123',
+        role: 'partner',
+        credits: 2,
+      }),
+    });
+    assert.equal(p1Create.status, 201);
+    assert.equal((await p1Create.json()).user.credits, 2);
+
+    const p2Create = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        username: 'partner2',
+        displayName: 'Sky Net',
+        password: 'p2pass123',
+        role: 'partner',
+        credits: 1,
+      }),
+    });
+    assert.equal(p2Create.status, 201);
+
+    const p1Cookie = await loginAsStaff(ctx.baseUrl, 'partner1', 'p1pass123');
+    const p2Cookie = await loginAsStaff(ctx.baseUrl, 'partner2', 'p2pass123');
+
+    // 2. partner1 generates 2 codes (2 -> 1 -> 0 credits), 3rd fails with 402
+    const c1Res = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1Cookie },
+      body: JSON.stringify({ customerName: 'Customer A' }),
+    });
+    assert.equal(c1Res.status, 201);
+    const c1 = await c1Res.json();
+    assert.equal(c1.remainingCredits, 1);
+
+    const c2Res = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1Cookie },
+      body: JSON.stringify({ customerName: 'Customer B' }),
+    });
+    assert.equal(c2Res.status, 201);
+    assert.equal((await c2Res.json()).remainingCredits, 0);
+
+    const c3Fail = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1Cookie },
+      body: JSON.stringify({ customerName: 'Customer C' }),
+    });
+    assert.equal(c3Fail.status, 402);
+    assert.equal((await c3Fail.json()).code, 'INSUFFICIENT_CREDITS');
+
+    // 3. Admin recharges partner1 with +5 credits
+    const rechargeRes = await fetch(`${ctx.baseUrl}/api/users/partner1/credits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ amount: 5, reason: 'Cash recharge' }),
+    });
+    assert.equal(rechargeRes.status, 200);
+    assert.equal((await rechargeRes.json()).user.credits, 5);
+
+    const c4Res = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1Cookie },
+      body: JSON.stringify({ customerName: 'Customer D' }),
+    });
+    assert.equal(c4Res.status, 201);
+    assert.equal((await c4Res.json()).remainingCredits, 4);
+
+    // 4. partner2 creates 1 code and must NOT see or control partner1's sessions
+    const p2SessRes = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p2Cookie },
+      body: JSON.stringify({ customerName: 'Sky Customer' }),
+    });
+    assert.equal(p2SessRes.status, 201);
+
+    const p2List = await (await fetch(`${ctx.baseUrl}/api/sessions`, { headers: { Cookie: p2Cookie } })).json();
+    assert.equal(p2List.sessions.length, 1);
+    assert.equal(p2List.sessions[0].customerName, 'Sky Customer');
+
+    const crossRouter = await fetch(`${ctx.baseUrl}/r/${c1.code}/`, { headers: { Cookie: p2Cookie } });
+    assert.equal(crossRouter.status, 403);
+
+    const crossEnd = await fetch(`${ctx.baseUrl}/api/sessions/${c1.code}/end`, {
+      method: 'POST',
+      headers: { Cookie: p2Cookie },
+    });
+    assert.equal(crossEnd.status, 403);
+
+    // Admin sees all sessions across partners
+    const adminList = await (await fetch(`${ctx.baseUrl}/api/sessions`, { headers: { Cookie: adminCookie } })).json();
+    assert.equal(adminList.sessions.length, 4);
+
+    // 5. partner1 ledger contains only partner1 transactions
+    const p1Ledger = await (await fetch(`${ctx.baseUrl}/api/credits/ledger`, { headers: { Cookie: p1Cookie } })).json();
+    assert.equal(p1Ledger.entries.length, 5);
+    assert.ok(p1Ledger.entries.every((e) => e.username === 'partner1'));
+
+    // 6. Admin suspends partner2 -> login rejected
+    const suspendRes = await fetch(`${ctx.baseUrl}/api/users/partner2`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ active: false }),
+    });
+    assert.equal(suspendRes.status, 200);
+
+    const p2SuspendedLogin = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'partner2', password: 'p2pass123' }),
+    });
+    assert.equal(p2SuspendedLogin.status, 401);
+  });
+
+  it('supports 3-tier super_admin -> admin -> staff hierarchy, zero-sum token transfers, staff refund on delete, and white-label branding', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+    const png1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    // 1. Super Admin creates two reseller Admin ISP companies with custom company names & logos
+    const exordRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({
+        username: 'exord_admin',
+        displayName: 'Exord Boss',
+        companyName: 'Exord Online',
+        logoDataUrl: png1x1,
+        password: 'exordpass123',
+        role: 'admin',
+        credits: 5,
+      }),
+    });
+    assert.equal(exordRes.status, 201);
+    const exordBody = await exordRes.json();
+    assert.equal(exordBody.user.role, 'admin');
+    assert.equal(exordBody.user.companyName, 'Exord Online');
+    assert.equal(exordBody.user.credits, 5);
+
+    const skyRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({
+        username: 'sky_admin',
+        companyName: 'SkyNet Fiber',
+        password: 'skypass123',
+        role: 'admin',
+        credits: 2,
+      }),
+    });
+    assert.equal(skyRes.status, 201);
+
+    const exordCookie = await loginAsStaff(ctx.baseUrl, 'exord_admin', 'exordpass123');
+    const skyCookie = await loginAsStaff(ctx.baseUrl, 'sky_admin', 'skypass123');
+
+    // Verify /api/auth/me exposes effective white-label branding
+    const exordMe = await (await fetch(`${ctx.baseUrl}/api/auth/me`, { headers: { Cookie: exordCookie } })).json();
+    assert.equal(exordMe.user.effectiveCompanyName, 'Exord Online');
+    assert.equal(exordMe.user.effectiveLogoDataUrl, png1x1);
+
+    // 2. Reseller Admin creates own staff with 2 tokens -> deducted from exord_admin (5 -> 3)
+    const staffRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: exordCookie },
+      body: JSON.stringify({
+        username: 'exord_tech1',
+        displayName: 'Rohan Tech',
+        password: 'techpass123',
+        role: 'admin', // Admin creating accounts must stay restricted to staff under self
+        credits: 2,
+      }),
+    });
+    assert.equal(staffRes.status, 201);
+    const staffCreated = await staffRes.json();
+    assert.equal(staffCreated.user.role, 'staff');
+    assert.equal(staffCreated.user.parentAdmin, 'exord_admin');
+    assert.equal(staffCreated.user.effectiveCompanyName, 'Exord Online');
+
+    const exordAfterCreate = await (await fetch(`${ctx.baseUrl}/api/auth/me`, { headers: { Cookie: exordCookie } })).json();
+    assert.equal(exordAfterCreate.user.credits, 3);
+
+    // Exceeding Admin's remaining 3 tokens fails with 402
+    const tooManyRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: exordCookie },
+      body: JSON.stringify({
+        username: 'exord_tech2',
+        password: 'techpass123',
+        credits: 10,
+      }),
+    });
+    assert.equal(tooManyRes.status, 402);
+
+    // 3. Zero-sum token give (+1) and take (-1) between exord_admin and exord_tech1
+    const giveRes = await fetch(`${ctx.baseUrl}/api/users/exord_tech1/credits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: exordCookie },
+      body: JSON.stringify({ amount: 1, reason: 'Daily quota' }),
+    });
+    assert.equal(giveRes.status, 200);
+    const giveJson = await giveRes.json();
+    assert.equal(giveJson.user.credits, 3);
+    assert.equal(giveJson.adminBalance, 2);
+
+    const takeRes = await fetch(`${ctx.baseUrl}/api/users/exord_tech1/credits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: exordCookie },
+      body: JSON.stringify({ amount: -1, reason: 'Recall unused token' }),
+    });
+    assert.equal(takeRes.status, 200);
+    const takeJson = await takeRes.json();
+    assert.equal(takeJson.user.credits, 2);
+    assert.equal(takeJson.adminBalance, 3);
+
+    // Cross-tenant admin cannot modify exord_tech1's tokens or view exord_admin users
+    const crossGive = await fetch(`${ctx.baseUrl}/api/users/exord_tech1/credits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: skyCookie },
+      body: JSON.stringify({ amount: 1 }),
+    });
+    assert.equal(crossGive.status, 400);
+
+    // 4. Staff creates session -> inherits Exord branding, visible to exord_admin, hidden from sky_admin
+    const staffCookie = await loginAsStaff(ctx.baseUrl, 'exord_tech1', 'techpass123');
+    const sessRes = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ customerName: 'Exord Client' }),
+    });
+    assert.equal(sessRes.status, 201);
+    const sess = await sessRes.json();
+    assert.equal(sess.remainingCredits, 1);
+
+    // Validate & custom logo endpoints for customer mobile app
+    const valRes = await fetch(`${ctx.baseUrl}/api/tunnel/validate/${sess.code}`);
+    assert.equal(valRes.status, 200);
+    const valJson = await valRes.json();
+    assert.equal(valJson.valid, true);
+    assert.equal(valJson.companyName, 'Exord Online');
+    assert.equal(valJson.ispName, 'Exord Online');
+    assert.equal(valJson.hasCustomLogo, true);
+
+    const logoRes = await fetch(`${ctx.baseUrl}/api/branding/logo/${sess.code}`);
+    assert.equal(logoRes.status, 200);
+    assert.equal(logoRes.headers.get('content-type'), 'image/png');
+    const logoBytes = Buffer.from(await logoRes.arrayBuffer());
+    assert.ok(logoBytes.length > 20);
+
+    // Default session (super_admin without custom logo) returns hasCustomLogo: false & 404 on logo endpoint
+    const superSess = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+        body: JSON.stringify({ customerName: 'Sundaram Direct' }),
+      })
+    ).json();
+    const superVal = await (await fetch(`${ctx.baseUrl}/api/tunnel/validate/${superSess.code}`)).json();
+    assert.equal(superVal.hasCustomLogo, false);
+    const superLogoRes = await fetch(`${ctx.baseUrl}/api/branding/logo/${superSess.code}`);
+    assert.equal(superLogoRes.status, 404);
+
+    // Company isolation on sessions: exord_admin sees exord_tech1's session; sky_admin gets empty list & 403
+    const exordSessions = await (await fetch(`${ctx.baseUrl}/api/sessions`, { headers: { Cookie: exordCookie } })).json();
+    assert.equal(exordSessions.sessions.length, 1);
+    assert.equal(exordSessions.sessions[0].code, sess.code);
+
+    const skySessions = await (await fetch(`${ctx.baseUrl}/api/sessions`, { headers: { Cookie: skyCookie } })).json();
+    assert.equal(skySessions.sessions.length, 0);
+
+    const skyRouterTry = await fetch(`${ctx.baseUrl}/r/${sess.code}/`, { headers: { Cookie: skyCookie } });
+    assert.equal(skyRouterTry.status, 403);
+
+    // 5. Super Admin takes -1 token from exord_admin (3 -> 2), and deleting exord_tech1 refunds remaining 1 token (2 -> 3)
+    const superTakeRes = await fetch(`${ctx.baseUrl}/api/users/exord_admin/credits`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({ amount: -1, reason: 'Super Admin adjustment' }),
+    });
+    assert.equal(superTakeRes.status, 200);
+    assert.equal((await superTakeRes.json()).user.credits, 2);
+
+    const delStaffRes = await fetch(`${ctx.baseUrl}/api/users/exord_tech1`, {
+      method: 'DELETE',
+      headers: { Cookie: exordCookie },
+    });
+    assert.equal(delStaffRes.status, 200);
+
+    const exordFinal = await (await fetch(`${ctx.baseUrl}/api/auth/me`, { headers: { Cookie: exordCookie } })).json();
+    assert.equal(exordFinal.user.credits, 3);
+  });
+
+  it('prevents second device from hijacking an active 6-digit code, protects /demo-router, and rate-limits code brute-forcing', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const demoBlocked = await fetch(`${ctx.baseUrl}/demo-router`, { redirect: 'manual' });
+    assert.equal(demoBlocked.status, 302);
+    assert.match(demoBlocked.headers.get('location'), /^\/panel\/login\.html/);
+
+    const adminCookie = await loginAsStaff(ctx.baseUrl);
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ customerName: 'Lock Test' }),
+      })
+    ).json();
+
+    const phone1 = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}`);
+    await new Promise((resolve) => {
+      phone1.on('message', (raw) => {
+        if (JSON.parse(raw.toString()).type === 'welcome') resolve();
+      });
+    });
+
+    // Second phone attempting to claim the same code must be rejected with 1008
+    const phone2 = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}`);
+    const closeCode = await new Promise((resolve) => {
+      phone2.on('close', (code) => resolve(code));
+    });
+    assert.equal(closeCode, 1008);
+    phone1.close();
+
+    // Brute-forcing 15+ invalid codes triggers HTTP 429 rate limit
+    let got429 = false;
+    for (let i = 0; i < 18; i++) {
+      const r = await fetch(`${ctx.baseUrl}/api/tunnel/validate/000000`);
+      if (r.status === 429) {
+        got429 = true;
+        break;
+      }
+    }
+    assert.equal(got429, true);
+  });
+
+  it('preserves non-UTF8 (GB2312/latin1) router bytes, skips shim on AJAX text/html fragments, and strips panel/Cloudflare headers & cookies', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const adminCookie = await loginAsStaff(ctx.baseUrl);
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ customerName: 'GX ONT Test' }),
+      })
+    ).json();
+
+    let capturedForward = null;
+    const gb2312Space = Buffer.from([0xa1, 0xa1]);
+    const gbHtmlBuf = Buffer.concat([
+      Buffer.from('<html><head><meta charset="gb2312"></head><body>Username:'),
+      gb2312Space,
+      Buffer.from('<form action="/boaform/admin/formLogin" method="POST"></form></body></html>'),
+    ]);
+
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'http_request') {
+          if (msg.path === '/cgi-bin/login.asp') {
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'text/html; charset=gb2312' },
+                bodyBase64: gbHtmlBuf.toString('base64'),
+              })
+            );
+          } else {
+            capturedForward = msg;
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'text/html' },
+                bodyBase64: Buffer.from('ok').toString('base64'),
+              })
+            );
+          }
+        }
+      });
+    });
+
+    // 1. Non-UTF8 HTML retains exact GB2312 bytes (0xA1 0xA1) instead of UTF-8 U+FFFD mojibake
+    const loginPageRes = await fetch(`${ctx.baseUrl}/r/${created.code}/cgi-bin/login.asp`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(loginPageRes.status, 200);
+    const returnedBuf = Buffer.from(await loginPageRes.arrayBuffer());
+    assert.ok(returnedBuf.includes(gb2312Space), 'Expected raw GB2312 bytes to remain intact');
+    assert.ok(!returnedBuf.includes(Buffer.from([0xef, 0xbf, 0xbd])), 'Must not corrupt bytes to U+FFFD');
+    assert.match(returnedBuf.toString('latin1'), new RegExp(`action="/r/${created.code}/boaform/admin/formLogin"`));
+
+    // 2. XHR/AJAX text/html response without document wrapper must NOT receive <script data-sb-shim>, and CF/panel cookies & headers are stripped
+    const ajaxRes = await fetch(`${ctx.baseUrl}/r/${created.code}/boaform/admin/formLogin`, {
+      method: 'POST',
+      headers: {
+        Cookie: `${adminCookie}; sb_active_code=${created.code}; cf_clearance=cfval; SESSIONID=router99`,
+        'CF-Connecting-IP': '1.2.3.4',
+        'CF-Ray': 'abc-DEL',
+        'X-Forwarded-For': '1.2.3.4',
+        'Sec-Fetch-Dest': 'empty',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: 'username=admin&psd=pass123',
+    });
+    assert.equal(ajaxRes.status, 200);
+    assert.equal(await ajaxRes.text(), 'ok');
+
+    assert.ok(capturedForward);
+    assert.equal(capturedForward.headers.cookie, 'SESSIONID=router99');
+    assert.equal(capturedForward.headers['cf-connecting-ip'], undefined);
+    assert.equal(capturedForward.headers['cf-ray'], undefined);
+    assert.equal(capturedForward.headers['x-forwarded-for'], undefined);
+
+    phoneWs.close();
+  });
+
+  it('hardens against routerIp ReDoS/XSS, router-to-panel API abuse, cross-origin mutations, oversized passwords, and revokes tokens on password reset', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const adminCookie = await loginAsStaff(ctx.baseUrl);
+
+    // 1. Oversized password > 128 chars rejected cleanly
+    const longPwRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        username: 'sec_staff',
+        password: 'A'.repeat(200),
+        role: 'staff',
+      }),
+    });
+    assert.equal(longPwRes.status, 400);
+
+    // 2. Create staff and confirm password change immediately invalidates previous session cookie
+    const createRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        username: 'sec_staff',
+        displayName: "O'Connor <img onerror=x>",
+        password: 'initialPass1',
+        role: 'staff',
+        credits: 2,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+
+    const oldStaffCookie = await loginAsStaff(ctx.baseUrl, 'sec_staff', 'initialPass1');
+    const resetRes = await fetch(`${ctx.baseUrl}/api/users/sec_staff`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ password: 'rotatedPass2' }),
+    });
+    assert.equal(resetRes.status, 200);
+
+    const oldCookieMe = await fetch(`${ctx.baseUrl}/api/auth/me`, { headers: { Cookie: oldStaffCookie } });
+    assert.equal(oldCookieMe.status, 401);
+
+    const staffCookie = await loginAsStaff(ctx.baseUrl, 'sec_staff', 'rotatedPass2');
+
+    // 3. Requests coming from proxied router pages (/r/<code>/) MUST NOT invoke panel APIs
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+        body: JSON.stringify({ customerName: 'Security Router' }),
+      })
+    ).json();
+
+    const routerAbuseRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      headers: {
+        Cookie: adminCookie,
+        Referer: `${ctx.baseUrl}/r/${created.code}/cgi-bin/login.asp`,
+      },
+    });
+    assert.equal(routerAbuseRes.status, 403);
+
+    const crossOriginPost = await fetch(`${ctx.baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: staffCookie,
+        Origin: 'https://evil-attacker.example',
+      },
+      body: JSON.stringify({ customerName: 'CSRF' }),
+    });
+    assert.equal(crossOriginPost.status, 403);
+
+    // 4. Rogue phone passing malicious routerIp (ReDoS/XSS payload) gets sanitized to 192.168.0.1
+    const maliciousIp = encodeURIComponent('(((169.254.169.254<script>alert(1)</script>');
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}&routerIp=${maliciousIp}`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        if (JSON.parse(raw.toString()).type === 'welcome') resolve();
+      });
+    });
+
+    phoneWs.send(
+      JSON.stringify({
+        type: 'meta_update',
+        meta: { routerIp: '127.0.0.1', deviceModel: '<script>evil</script>Phone' },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 40));
+
+    const liveSession = ctx.store.getByCode(created.code);
+    assert.equal(liveSession.phoneMeta.routerIp, '192.168.0.1');
+    assert.ok(!liveSession.phoneMeta.deviceModel.includes('<'));
+
+    // Closing phone cleanly releases test cleanup
+    phoneWs.close();
+  });
+
+  it('supports extended white-label config, notice banner, deep-link landing, telemetry/photo/router-switch & scoped CSV session history', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+
+    // 1. Create reseller admin with extended white-label profile & custom URLs
+    const createAdminRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({
+        username: 'reseller_a',
+        displayName: 'Fiber A',
+        companyName: 'Reseller A Fiber',
+        password: 'password123',
+        role: 'admin',
+        credits: 5,
+      }),
+    });
+    assert.equal(createAdminRes.status, 201);
+
+    const patchBrandingRes = await fetch(`${ctx.baseUrl}/api/users/reseller_a`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({
+        supportPhone: '+919876543210',
+        supportWhatsapp: '919876543210',
+        speedtestUrl: 'https://sundaram.speedtestcustom.com/',
+        selfcareUrl: 'https://selfcare.sundarambroadband.co.in',
+        noticeBanner: 'Fiber upgrade in Sector 5',
+      }),
+    });
+    assert.equal(patchBrandingRes.status, 200);
+
+    // Non-HTTPS URL in branding must be rejected
+    const badUrlRes = await fetch(`${ctx.baseUrl}/api/users/reseller_a`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({ speedtestUrl: 'http://insecure.example.com' }),
+    });
+    assert.equal(badUrlRes.status, 400);
+
+    // 2. Public app-config & assetlinks
+    const appCfgRes = await fetch(`${ctx.baseUrl}/api/app-config`);
+    assert.equal(appCfgRes.status, 200);
+    const appCfg = await appCfgRes.json();
+    assert.equal(appCfg.ok, true);
+    assert.equal(appCfg.branding.supportPhone, '+919932978787');
+    assert.equal(appCfg.branding.speedtestUrl, 'https://sundaram.speedtestcustom.com/');
+
+    const assetRes = await fetch(`${ctx.baseUrl}/.well-known/assetlinks.json`);
+    assert.equal(assetRes.status, 200);
+    const assetJson = await assetRes.json();
+    assert.ok(Array.isArray(assetJson));
+    assert.equal(assetJson[0].target.package_name, 'com.sundarambroadband.remote');
+
+    // 3. Admin notice banner endpoint works for admin
+    const adminCookie = await loginAsStaff(ctx.baseUrl, 'reseller_a', 'password123');
+    const noticeRes = await fetch(`${ctx.baseUrl}/api/branding/notice`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ noticeBanner: 'Scheduled ONT maintenance 4 PM' }),
+    });
+    assert.equal(noticeRes.status, 200);
+
+    // Create a session under reseller_a (with CSV formula payload in customerName)
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify({ customerName: '=CMD|calc', customerId: 'SUB-99' }),
+      })
+    ).json();
+
+    // Validate returns extended branding & notice for this code
+    const valRes = await fetch(`${ctx.baseUrl}/api/tunnel/validate/${created.code}`);
+    assert.equal(valRes.status, 200);
+    const valJson = await valRes.json();
+    assert.equal(valJson.companyName, 'Reseller A Fiber');
+    assert.equal(valJson.supportPhone, '+919876543210');
+    assert.equal(valJson.noticeBanner, 'Scheduled ONT maintenance 4 PM');
+
+    // Deep-link landing page renders 1-tap mysundaram://open?code=... link
+    const openRes = await fetch(`${ctx.baseUrl}/open/${created.code}`);
+    assert.equal(openRes.status, 200);
+    const openHtml = await openRes.text();
+    assert.ok(openHtml.includes(`mysundaram://open?code=${created.code}`));
+
+    // 4. Phone attaches with signal/band/loss/secondaryRouters + sends valid PNG photo + receives switch_router
+    let switchedMsg = null;
+    const phoneWs = new WebSocket(
+      `${ctx.wsBaseUrl}/ws/phone?code=${created.code}&routerIp=192.168.0.1&rssi=-54&quality=Excellent&band=5%20GHz&linkSpeed=433&loss=0&secondaryRouters=192.168.0.2,127.0.0.1`
+    );
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'switch_router') switchedMsg = msg;
+      });
+    });
+
+    const tinyPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    phoneWs.send(JSON.stringify({ type: 'router_photo', imageBase64: tinyPngB64, caption: 'PON LED Green' }));
+    await new Promise((r) => setTimeout(r, 40));
+
+    const liveSession = ctx.store.getByCode(created.code);
+    assert.equal(liveSession.phoneMeta.signalDbm, -54);
+    assert.equal(liveSession.phoneMeta.bandLabel, '5 GHz');
+    assert.deepEqual(liveSession.phoneMeta.secondaryRouters, ['192.168.0.2']);
+
+    // Photo binary endpoint accessible by owner admin
+    const photoRes = await fetch(`${ctx.baseUrl}/api/sessions/${created.code}/photo/0`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(photoRes.status, 200);
+    assert.equal(photoRes.headers.get('content-type'), 'image/png');
+
+    // Switch router API forwards switch_router message & rejects non-private IP
+    const switchBadRes = await fetch(`${ctx.baseUrl}/api/sessions/${created.code}/target-router`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ routerIp: '169.254.169.254' }),
+    });
+    assert.equal(switchBadRes.status, 400);
+
+    const switchOkRes = await fetch(`${ctx.baseUrl}/api/sessions/${created.code}/target-router`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ routerIp: '192.168.0.2' }),
+    });
+    assert.equal(switchOkRes.status, 200);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(switchedMsg && switchedMsg.routerIp, '192.168.0.2');
+
+    // Second unrelated tenant admin B cannot read photo or end session or see reseller_a history
+    await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({ username: 'reseller_b', password: 'password123', role: 'admin', credits: 2 }),
+    });
+    const adminBCookie = await loginAsStaff(ctx.baseUrl, 'reseller_b', 'password123');
+    const crossPhotoRes = await fetch(`${ctx.baseUrl}/api/sessions/${created.code}/photo/0`, {
+      headers: { Cookie: adminBCookie },
+    });
+    assert.equal(crossPhotoRes.status, 403);
+
+    // 5. End session -> persisted to history & exported CSV with formula neutralization
+    const endRes = await fetch(`${ctx.baseUrl}/api/sessions/${created.code}/end`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(endRes.status, 200);
+
+    const histARes = await fetch(`${ctx.baseUrl}/api/sessions/history`, { headers: { Cookie: adminCookie } });
+    assert.equal(histARes.status, 200);
+    const histA = await histARes.json();
+    assert.ok(histA.history.some((h) => h.code === created.code && h.photoCount === 1));
+
+    const histBRes = await fetch(`${ctx.baseUrl}/api/sessions/history`, { headers: { Cookie: adminBCookie } });
+    const histB = await histBRes.json();
+    assert.equal(histB.history.some((h) => h.code === created.code), false);
+
+    const csvRes = await fetch(`${ctx.baseUrl}/api/sessions/history.csv`, { headers: { Cookie: adminCookie } });
+    assert.equal(csvRes.status, 200);
+    const csvText = await csvRes.text();
+    assert.ok(csvText.includes(`"'=CMD|calc"`), 'CSV must prefix formula-leading cell values');
+
+    phoneWs.close();
+  });
+});

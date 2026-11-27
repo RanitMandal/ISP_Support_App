@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Staff Login — Sundaram Broadband</title>
+  <link rel="icon" type="image/png" href="/panel/assets/logo-icon.png" />
+  <link rel="stylesheet" href="/panel/styles.css" />
+</head>
+<body class="login-body">
+  <main class="login-wrap">
+    <div class="login-card">
+      <div class="login-brand">
+        <img src="/panel/assets/logo-banner.png" alt="Sundaram Broadband" class="login-logo-banner" />
+      </div>
+      <h1 class="login-title">Staff Support Login</h1>
+      <p class="login-subtitle">Sign in with your Sundaram Broadband technician or admin account to manage remote router sessions.</p>
+
+      <div id="loginError" class="alert-error hidden"></div>
+
+      <form id="loginForm">
+        <label for="loginUsername">Username</label>
+        <input id="loginUsername" type="text" autocomplete="username" placeholder="Enter username" required autofocus />
+
+        <label for="loginPassword">Password</label>
+        <div class="pass-wrap">
+          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Enter password" required />
+          <button type="button" id="togglePass" class="pass-toggle" aria-label="Show password">Show</button>
+        </div>
+
+        <button type="submit" id="btnLoginSubmit" class="btn btn-primary btn-full">Sign In</button>
+      </form>
+
+      <div class="login-footer">
+        Protected ISP Support Portal · My Sundaram
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const loginForm = document.getElementById('loginForm');
+    const loginError = document.getElementById('loginError');
+    const passInput = document.getElementById('loginPassword');
+    const togglePass = document.getElementById('togglePass');
+    const btnSubmit = document.getElementById('btnLoginSubmit');
+
+    function getNextPath() {
+      const params = new URLSearchParams(window.location.search);
+      const next = params.get('next') || '/panel/remote';
+      return next.startsWith('/') ? next : '/panel/remote';
+    }
+
+    fetch('/api/auth/me').then((res) => {
+      if (res.ok) window.location.replace(getNextPath());
+    }).catch(() => {});
+
+    togglePass.onclick = () => {
+      const isPass = passInput.type === 'password';
+      passInput.type = isPass ? 'text' : 'password';
+      togglePass.textContent = isPass ? 'Hide' : 'Show';
+    };
+
+    loginForm.onsubmit = async (e) => {
+      e.preventDefault();
+      loginError.classList.add('hidden');
+      btnSubmit.disabled = true;
+      btnSubmit.textContent = 'Signing in...';
+
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: document.getElementById('loginUsername').value.trim(),
+            password: passInput.value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          loginError.textContent = data.error || 'Login failed';
+          loginError.classList.remove('hidden');
+          btnSubmit.disabled = false;
+          btnSubmit.textContent = 'Sign In';
+          return;
+        }
+        window.location.replace(getNextPath());
+      } catch {
+        loginError.textContent = 'Cannot reach server. Please check connection.';
+        loginError.classList.remove('hidden');
+        btnSubmit.disabled = false;
+        btnSubmit.textContent = 'Sign In';
+      }
+    };
+  </script>
+</body>
+</html>

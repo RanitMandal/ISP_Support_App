@@ -1,0 +1,40 @@
+# Operating System & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.log
+
+# Environment configuration (keep *.example templates tracked)
+.env
+.env.*
+!.env.example
+
+# Node.js Relay Server dependencies & runtime database/secrets
+server/node_modules/
+server/data/
+npm-debug.log*
+
+# Android / Gradle caches, IDE files & local SDK paths
+.gradle/
+android-app/.gradle/
+android-app/.idea/
+android-app/local.properties
+android-app/captures/
+android-app/**/build/
+build/
+*.iml
+
+# App signing keystores & credentials (keep backed up privately outside Git)
+android-app/keystore/
+android-app/keystore.properties
+*.jks
+*.keystore
+*.p12
+
+# Built binaries & deployment archives
+*.apk
+*.aab
+*.ap_
+*.dex
+*.zip

@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sundaram Broadband — Remote Router Login Panel</title>
+  <link id="faviconLink" rel="icon" type="image/png" href="/panel/assets/logo-icon.png" />
+  <link rel="stylesheet" href="/panel/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <img id="topbarLogoImg" src="/panel/assets/logo-banner.png" alt="Company Logo" class="topbar-logo-banner" />
+        <span id="topbarCompanyName" class="topbar-company-name hidden"></span>
+        <span class="brand-divider"></span>
+        <div class="brand-sub">Remote Router Support</div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="serverBadge" class="server-pill">
+          <span class="dot offline"></span>
+          <span id="serverBadgeText">Connecting...</span>
+        </div>
+        <div id="creditBadge" class="credit-pill">Tokens: --</div>
+        <button id="btnOpenNewModal" class="btn btn-primary">+ Generate 6-digit code</button>
+        <button id="btnSessionHistory" class="btn btn-ghost">History</button>
+        <button id="btnNoticeBanner" class="btn btn-ghost hidden">Notice</button>
+        <button id="btnManageUsers" class="btn btn-ghost hidden">Users &amp; Tokens</button>
+        <button id="btnCreditLedger" class="btn btn-ghost">Token Log</button>
+        <button id="btnAccountMenu" class="btn btn-ghost">Account</button>
+        <button id="btnLogout" class="btn btn-danger-outline">Logout</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="banner" id="lanInfoBanner">
+      <div>
+        <strong id="bannerBrandTitle">Sundaram Broadband Platform</strong>
+        <span id="lanInfoText">Loading portal details...</span>
+      </div>
+      <div class="banner-actions">
+        <span class="user-tag" id="loggedUserBadge">Signed in</span>
+        <a href="/demo-router" target="_blank" rel="noopener" class="btn btn-ghost btn-sm">Demo Router UI</a>
+      </div>
+    </section>
+
+    <div class="page-head">
+      <div>
+        <h1>Remote Router Login</h1>
+        <p class="subtitle">
+          Open a customer's router from office — even when remote management is off or router has no internet.
+        </p>
+      </div>
+      <div class="stats-row">
+        <div class="stat-pill"><strong id="connectedCount">0</strong> connected now</div>
+        <div class="stat-pill"><strong id="waitingCount">0</strong> codes waiting</div>
+      </div>
+    </div>
+
+    <section class="panel-card">
+      <div class="card-header">
+        <h2>Connected now</h2>
+        <span class="hint">Each session lasts 30 minutes. Customer sees live activity and can stop anytime.</span>
+      </div>
+      <div id="connectedList" class="connected-list">
+        <div class="empty-state">No active router tunnels right now. Generate a 6-digit code and ask your customer to enter it in the app.</div>
+      </div>
+    </section>
+
+    <section class="panel-card">
+      <div class="card-header">
+        <h2>Codes</h2>
+        <span class="hint">1 Token = 1 Generated Code / Session. Locks to the first phone that uses it.</span>
+      </div>
+      <div class="table-wrap">
+        <table class="codes-table">
+          <thead>
+            <tr>
+              <th>Code</th>
+              <th>Customer</th>
+              <th>Status</th>
+              <th>Phone / Connection</th>
+              <th>Created By</th>
+              <th>Created</th>
+              <th class="right">Action</th>
+            </tr>
+          </thead>
+          <tbody id="codesTableBody">
+            <tr>
+              <td colspan="7" class="empty-cell">No codes generated yet.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Create 6-digit code Modal -->
+  <div id="createModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Generate Remote Support Code</h3>
+        <button id="btnCloseModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="createCodeCreditNote" class="credit-note hidden"></div>
+      <div id="createCodeError" class="alert-error hidden"></div>
+      <form id="createSessionForm">
+        <label for="customerName">Customer Name</label>
+        <input id="customerName" type="text" placeholder="e.g. Karim Mia" required />
+
+        <label for="customerId">Customer / PPPoE ID (optional)</label>
+        <input id="customerId" type="text" placeholder="e.g. ID 2041" />
+
+        <div class="modal-actions">
+          <button type="button" id="btnCancelModal" class="btn btn-ghost">Cancel</button>
+          <button type="submit" id="btnCreateCodeSubmit" class="btn btn-primary">Generate Code</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Live Activity Log Modal -->
+  <div id="logModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="logModalTitle">Session Activity</h3>
+        <button id="btnCloseLogModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="logModalBody" class="log-list"></div>
+    </div>
+  </div>
+
+  <!-- Change Own Password Modal -->
+  <div id="accountModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Change Password</h3>
+        <button id="btnCloseAccountModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="passwordError" class="alert-error hidden"></div>
+      <form id="changePasswordForm">
+        <label for="curPassword">Current Password</label>
+        <input id="curPassword" type="password" required />
+        <label for="newPassword">New Password (min 6 chars)</label>
+        <input id="newPassword" type="password" minlength="6" required />
+        <div class="modal-actions">
+          <button type="button" id="btnCancelAccountModal" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Update Password</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Super Admin / Admin User & Token Management Modal -->
+  <div id="usersModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <h3 id="usersModalTitle">Users, White-Label Branding &amp; Tokens</h3>
+        <button id="btnCloseUsersModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="usersModalNote" class="credit-note hidden"></div>
+      <div id="usersError" class="alert-error hidden"></div>
+
+      <form id="createUserForm" class="client-create-form">
+        <input id="newUsername" type="text" placeholder="Username (e.g. exord_isp)" required />
+        <input id="newDisplayName" type="text" placeholder="Display Name" />
+        <input id="newCompanyName" type="text" placeholder="Company Name (white-label)" />
+        <input id="newUserPass" type="password" placeholder="Password (min 6)" minlength="6" required />
+        <select id="newUserRole">
+          <option value="admin">Admin (Reseller Company)</option>
+          <option value="staff">Staff (Technician)</option>
+          <option value="super_admin">Super Admin</option>
+        </select>
+        <select id="newParentAdmin" class="hidden"></select>
+        <input id="newUserCredits" type="number" min="0" value="10" placeholder="Tokens" title="Initial Tokens (1 token = 1 code)" />
+        <button type="submit" class="btn btn-primary">Create Account</button>
+      </form>
+
+      <div id="usersList" class="users-list"></div>
+    </div>
+  </div>
+
+  <!-- Token Give / Take Sub-Modal -->
+  <div id="rechargeModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="rechargeTitle">Give / Take Tokens</h3>
+        <button id="btnCloseRechargeModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="rechargeSubNote" class="credit-note hidden"></div>
+      <div id="rechargeError" class="alert-error hidden"></div>
+      <form id="rechargeForm">
+        <input id="rechargeUsername" type="hidden" />
+        <label for="rechargeAmount">Token Amount (+ to give, - to take back)</label>
+        <input id="rechargeAmount" type="number" value="10" required />
+        <div class="quick-amounts">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setRechargeAmount(5)">+5</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setRechargeAmount(10)">+10</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setRechargeAmount(25)">+25</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setRechargeAmount(50)">+50</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setRechargeAmount(-5)">-5</button>
+        </div>
+        <label for="rechargeReason">Note / Payment Ref (optional)</label>
+        <input id="rechargeReason" type="text" placeholder="e.g. Monthly reseller package" />
+        <div class="modal-actions">
+          <button type="button" id="btnCancelRechargeModal" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Apply Tokens</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Super Admin Per-User White-Label Branding (Logo + Company Name + Self-Care URLs) Modal -->
+  <div id="brandingModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide modal-scroll">
+      <div class="modal-head">
+        <h3 id="brandingTitle">Edit Company Branding &amp; Portal Links</h3>
+        <button id="btnCloseBrandingModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="brandingError" class="alert-error hidden"></div>
+      <form id="brandingForm">
+        <input id="brandingUsername" type="hidden" />
+        <label for="brandingCompanyName">Company Name (shown in portal &amp; customer app)</label>
+        <input id="brandingCompanyName" type="text" placeholder="e.g. Sundaram Broadband" />
+
+        <div class="form-grid-2">
+          <div>
+            <label for="brandingSupportPhone">Support Phone (Call)</label>
+            <input id="brandingSupportPhone" type="text" placeholder="+919932978787" />
+          </div>
+          <div>
+            <label for="brandingSupportWhatsapp">Support WhatsApp (digits with country code)</label>
+            <input id="brandingSupportWhatsapp" type="text" placeholder="919932978787" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div>
+            <label for="brandingSpeedtestUrl">Speedtest URL (HTTPS)</label>
+            <input id="brandingSpeedtestUrl" type="url" placeholder="https://sundaram.speedtestcustom.com/" />
+          </div>
+          <div>
+            <label for="brandingSelfcareUrl">Self-Care / Pay Bill URL (HTTPS)</label>
+            <input id="brandingSelfcareUrl" type="url" placeholder="https://selfcare.sundarambroadband.co.in" />
+          </div>
+        </div>
+
+        <div class="form-grid-2">
+          <div>
+            <label for="brandingPlansUrl">Plans URL (HTTPS)</label>
+            <input id="brandingPlansUrl" type="url" placeholder="https://sundarambroadband.co.in/plans.html" />
+          </div>
+          <div>
+            <label for="brandingTvOttUrl">TV &amp; OTT URL (HTTPS)</label>
+            <input id="brandingTvOttUrl" type="url" placeholder="https://sundarambroadband.co.in/tv.html" />
+          </div>
+        </div>
+
+        <label for="brandingNoticeBanner">Customer App Notice Banner (optional outage / alert)</label>
+        <input id="brandingNoticeBanner" type="text" maxlength="240" placeholder="Leave blank to hide notice banner in customer app" />
+
+        <label for="brandingLogoFile">Upload Custom Logo (PNG / JPG / WebP)</label>
+        <input id="brandingLogoFile" type="file" accept="image/png,image/jpeg,image/webp" />
+
+        <div class="branding-preview-wrap">
+          <img id="brandingPreviewImg" src="/panel/assets/logo-icon.png" alt="Preview" class="branding-preview-img" />
+          <button type="button" id="btnClearBrandingLogo" class="btn btn-ghost btn-sm">Use Default Logo</button>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" id="btnCancelBrandingModal" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Branding</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Admin / Super Admin Notice Banner Modal -->
+  <div id="noticeModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>App Notice / Outage Banner</h3>
+        <button id="btnCloseNoticeModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="noticeError" class="alert-error hidden"></div>
+      <form id="noticeForm">
+        <label for="noticeBannerInput">Notice shown inside customer app (max 240 chars)</label>
+        <input id="noticeBannerInput" type="text" maxlength="240" placeholder="e.g. Fiber maintenance near Sector 4 till 4 PM" />
+        <p class="hint">Leave empty and save to clear the banner.</p>
+        <div class="modal-actions">
+          <button type="button" id="btnClearNoticeText" class="btn btn-ghost">Clear Notice</button>
+          <button type="button" id="btnCancelNoticeModal" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Notice</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ONU / Router Photo Viewer Modal -->
+  <div id="photoModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3 id="photoTitle">Customer Router / ONU Photo</h3>
+        <button id="btnClosePhotoModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="photoGallery" class="photo-gallery"></div>
+    </div>
+  </div>
+
+  <!-- Persistent Session History & CSV Export Modal -->
+  <div id="historyModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <h3>Session History</h3>
+        <div class="head-actions">
+          <button type="button" id="btnExportHistoryCsv" class="btn btn-primary btn-sm">Download CSV</button>
+          <button id="btnCloseHistoryModal" class="icon-btn" aria-label="Close">&times;</button>
+        </div>
+      </div>
+      <div id="historyList" class="log-list"></div>
+    </div>
+  </div>
+
+  <!-- Token History Ledger Modal -->
+  <div id="ledgerModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>Token History Ledger</h3>
+        <button id="btnCloseLedgerModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="ledgerList" class="log-list"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/panel/app.js"></script>
+</body>
+</html>

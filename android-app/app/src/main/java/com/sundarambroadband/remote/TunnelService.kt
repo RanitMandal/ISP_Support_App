@@ -1,0 +1,624 @@
+package com.sundarambroadband.remote
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Build
+import android.os.IBinder
+import android.util.Base64
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+
+class TunnelService : Service() {
+
+    companion object {
+        const val ACTION_START = "com.sundarambroadband.remote.START_TUNNEL"
+        const val ACTION_STOP = "com.sundarambroadband.remote.STOP_TUNNEL"
+        const val ACTION_SEND_PHOTO = "com.sundarambroadband.remote.SEND_PHOTO"
+        const val EXTRA_CODE = "code"
+        const val EXTRA_COMPANY_NAME = "company_name"
+        const val EXTRA_PHOTO_B64 = "photo_b64"
+        const val EXTRA_PHOTO_CAPTION = "photo_caption"
+
+        private const val CHANNEL_ID = "sundaram_remote_tunnel"
+        private const val NOTIFICATION_ID = 4001
+        private const val MAX_ROUTER_RESPONSE_BYTES = 10 * 1024 * 1024
+        private val CODE_REGEX = Regex("^\\d{6}$")
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private lateinit var connectivityManager: ConnectivityManager
+
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var cellularCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var activeCompanyName: String = "My Sundaram"
+
+    private var wifiClient: OkHttpClient? = null
+    private var serverClient: OkHttpClient? = null
+    private var webSocket: WebSocket? = null
+    @Volatile
+    private var lockedRouterIp: String = ""
+    private var connectJob: Job? = null
+    private var stopping = false
+
+    override fun onCreate() {
+        super.onCreate()
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        createNotificationChannel()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopTunnel("Stopped by you")
+                return START_NOT_STICKY
+            }
+            ACTION_START -> {
+                val code = intent.getStringExtra(EXTRA_CODE)?.trim() ?: return START_NOT_STICKY
+                if (!CODE_REGEX.matches(code)) return START_NOT_STICKY
+                val companyName = intent.getStringExtra(EXTRA_COMPANY_NAME)?.takeIf { it.isNotBlank() }
+                    ?: "Sundaram Broadband"
+                activeCompanyName = companyName
+                promoteToForeground("Connecting to $companyName...")
+                startTunnelFlow(code, companyName)
+            }
+            ACTION_SEND_PHOTO -> {
+                val b64 = intent.getStringExtra(EXTRA_PHOTO_B64)?.trim() ?: return START_NOT_STICKY
+                val caption = intent.getStringExtra(EXTRA_PHOTO_CAPTION)?.trim().orEmpty()
+                    .ifEmpty { "Router / ONU LED photo" }
+                val payload = JSONObject()
+                    .put("type", "router_photo")
+                    .put("imageBase64", b64)
+                    .put("caption", caption)
+                    .toString()
+                val sent = webSocket?.send(payload) == true
+                if (sent) {
+                    TunnelStateBus.update {
+                        it.copy(
+                            photosSent = it.photosSent + 1,
+                            logs = (it.logs + ActivityEntry(nowTimeLabel(), "Sent $caption to support")).takeLast(50)
+                        )
+                    }
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startTunnelFlow(code: String, companyName: String) {
+        stopping = false
+        connectJob?.cancel()
+        TunnelStateBus.update {
+            TunnelUiState(
+                phase = TunnelPhase.CONNECTING,
+                code = code,
+                companyName = companyName,
+                wifiName = NetworkUtils.getWifiDisplayName(this)
+            )
+        }
+
+        connectJob = serviceScope.launch {
+            // 1. Bind Wi-Fi network (works even when router has NO internet)
+            val wifiNet = requestNetworkAsync(
+                NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build(),
+                timeoutMs = 8000L,
+                isWifi = true
+            )
+
+            if (wifiNet == null) {
+                failConnection("Wi-Fi is not connected. Please connect to the router's Wi-Fi first.")
+                return@launch
+            }
+
+            val gatewayIp = NetworkUtils.extractGatewayIp(this@TunnelService, connectivityManager, wifiNet)
+            if (gatewayIp.isBlank() || !NetworkUtils.isPrivateLanIp(gatewayIp)) {
+                failConnection("Could not detect a valid local router gateway IP.")
+                return@launch
+            }
+
+            lockedRouterIp = gatewayIp
+            wifiClient = OkHttpClient.Builder()
+                .socketFactory(wifiNet.socketFactory)
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+
+            val radio = NetworkUtils.collectWifiRadioMetrics(this@TunnelService)
+            val (_, packetLossPct) = NetworkUtils.measureGatewayLatencyAndLoss(wifiNet, gatewayIp)
+            val secondaryRouters = NetworkUtils.discoverSecondaryRouters(wifiNet, gatewayIp)
+
+            TunnelStateBus.update {
+                it.copy(
+                    routerIp = gatewayIp,
+                    secondaryRouters = secondaryRouters,
+                    stepRouterReady = true
+                )
+            }
+
+            // 2. Select Internet path: Wi-Fi when validated, otherwise wake/bind Cellular Mobile Data concurrently with Wi-Fi.
+            var selectedInternetNet: Network? = null
+            var internetPathLabel = "Wi-Fi"
+
+            val wifiValidated = connectivityManager.getNetworkCapabilities(wifiNet)
+                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+
+            if (wifiValidated && NetworkUtils.isLockedServerReachable(wifiNet)) {
+                selectedInternetNet = wifiNet
+                internetPathLabel = "Wi-Fi"
+            } else {
+                val cellNet = requestNetworkAsync(
+                    NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        .build(),
+                    timeoutMs = 10000L,
+                    isWifi = false
+                )
+
+                if (cellNet != null && NetworkUtils.isLockedServerReachable(cellNet)) {
+                    selectedInternetNet = cellNet
+                    internetPathLabel = "Mobile data"
+                } else if (!wifiValidated && NetworkUtils.isLockedServerReachable(wifiNet)) {
+                    selectedInternetNet = wifiNet
+                    internetPathLabel = "Wi-Fi"
+                }
+            }
+
+            if (selectedInternetNet == null) {
+                failConnection(
+                    "Unable to reach $companyName support server. Please turn ON Mobile Data or check internet."
+                )
+                return@launch
+            }
+
+            TunnelStateBus.update {
+                it.copy(internetPath = internetPathLabel, stepInternetReady = true)
+            }
+
+            // 3. Open TLS-enforced WebSocket Reverse Tunnel to the locked server domain (with network-bound DNS)
+            serverClient = EndpointVault.buildServerClient(
+                network = selectedInternetNet,
+                connectTimeoutMs = 10000L,
+                readTimeoutMs = 15000L,
+                pingIntervalSec = 20L
+            )
+
+            openTunnelWebSocket(
+                code = code,
+                routerIp = gatewayIp,
+                internetPath = internetPathLabel,
+                radio = radio,
+                packetLossPct = packetLossPct,
+                secondaryRouters = secondaryRouters
+            )
+        }
+    }
+
+    private fun openTunnelWebSocket(
+        code: String,
+        routerIp: String,
+        internetPath: String,
+        radio: WifiRadioMetrics,
+        packetLossPct: Int?,
+        secondaryRouters: List<String>
+    ) {
+        val wsBase = EndpointVault.wssBaseUrl()
+        val device = URLEncoder.encode(NetworkUtils.deviceDisplayName(), "UTF-8")
+        val wifi = URLEncoder.encode(NetworkUtils.getWifiDisplayName(this), "UTF-8")
+        val pathEnc = URLEncoder.encode(internetPath, "UTF-8")
+        val qualityEnc = URLEncoder.encode(radio.quality, "UTF-8")
+        val bandEnc = URLEncoder.encode(radio.bandLabel, "UTF-8")
+        val secEnc = URLEncoder.encode(secondaryRouters.joinToString(","), "UTF-8")
+        val fullWsUrl = buildString {
+            append("$wsBase/ws/phone?code=$code&device=$device&wifi=$wifi&routerIp=$routerIp&path=$pathEnc")
+            if (radio.rssiDbm != null) append("&rssi=${radio.rssiDbm}")
+            if (radio.quality.isNotBlank()) append("&quality=$qualityEnc")
+            if (radio.bandLabel.isNotBlank()) append("&band=$bandEnc")
+            if (radio.linkSpeedMbps != null) append("&linkSpeed=${radio.linkSpeedMbps}")
+            if (packetLossPct != null) append("&loss=$packetLossPct")
+            if (secondaryRouters.isNotEmpty()) append("&secondaryRouters=$secEnc")
+        }
+
+        val request = Request.Builder().url(fullWsUrl).build()
+        if (request.url.host != EndpointVault.serverHost()) {
+            failConnection("Untrusted endpoint blocked.")
+            return
+        }
+
+        webSocket = serverClient?.newWebSocket(request, object : WebSocketListener() {
+
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                promoteToForeground("Remote Router Login active ($internetPath)")
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                handleServerMessage(webSocket, text)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!stopping) {
+                    finishFromRemote(reason.ifBlank { "Session closed" })
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!stopping) {
+                    failConnection("Tunnel disconnected. Please check Mobile Data or Wi-Fi.")
+                }
+            }
+        })
+    }
+
+    private fun handleServerMessage(ws: WebSocket, text: String) {
+        val json = try {
+            JSONObject(text)
+        } catch (_: Exception) {
+            return
+        }
+
+        when (json.optString("type")) {
+            "welcome" -> {
+                val expiresAt = json.optLong("expiresAt", System.currentTimeMillis() + 30 * 60_000L)
+                TunnelStateBus.update {
+                    it.copy(
+                        phase = TunnelPhase.ACTIVE,
+                        stepServerReady = true,
+                        expiresAtMs = expiresAt
+                    )
+                }
+            }
+            "activity_log" -> {
+                val entryObj = json.optJSONObject("entry")
+                val bytes = json.optLong("bytesUsed", TunnelStateBus.state.value.bytesUsed)
+                if (entryObj != null) {
+                    val entry = ActivityEntry(
+                        timeLabel = entryObj.optString("timeLabel", nowTimeLabel()),
+                        message = entryObj.optString("message", "")
+                    )
+                    TunnelStateBus.update {
+                        it.copy(
+                            bytesUsed = bytes,
+                            logs = (it.logs + entry).takeLast(50)
+                        )
+                    }
+                }
+            }
+            "http_request" -> {
+                forwardHttpToRouter(ws, json)
+            }
+            "switch_router" -> {
+                val nextIp = json.optString("routerIp", "").trim()
+                if (NetworkUtils.isPrivateLanIp(nextIp)) {
+                    lockedRouterIp = nextIp
+                    TunnelStateBus.update {
+                        it.copy(
+                            routerIp = nextIp,
+                            logs = (it.logs + ActivityEntry(nowTimeLabel(), "Target switched to $nextIp")).takeLast(50)
+                        )
+                    }
+                }
+            }
+            "session_ended" -> {
+                val reason = json.optString("reason", "Session ended")
+                finishFromRemote(reason)
+            }
+        }
+    }
+
+    private fun isSafeRelativePath(path: String): Boolean {
+        if (!path.startsWith("/")) return false
+        if (path.startsWith("//")) return false
+        if (path.contains("://") || path.contains("\\") || path.contains("@")) return false
+        if (path.contains("..")) return false
+        return path.none { it.code < 0x20 || it.code == 0x7F }
+    }
+
+    private fun forwardHttpToRouter(ws: WebSocket, reqJson: JSONObject) {
+        val client = wifiClient ?: return
+        val reqId = reqJson.optString("reqId")
+        val method = reqJson.optString("method", "GET").uppercase(Locale.US)
+        val rawPath = reqJson.optString("path", "/")
+        val bodyB64 = reqJson.optString("bodyBase64", "")
+        val headersJson = reqJson.optJSONObject("headers")
+
+        // Strict gateway-only & path-safety validation
+        if (!NetworkUtils.isPrivateLanIp(lockedRouterIp)) return
+        val safePath = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+        if (!isSafeRelativePath(safePath)) {
+            sendErrorResponse(ws, reqId, 400, "Blocked invalid router path")
+            return
+        }
+
+        val parsedTarget = "http://$lockedRouterIp$safePath".toHttpUrlOrNull()
+        if (parsedTarget == null || parsedTarget.host != lockedRouterIp) {
+            sendErrorResponse(ws, reqId, 400, "Blocked untrusted target host")
+            return
+        }
+
+        val allowedMethods = setOf("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
+        if (method !in allowedMethods) {
+            sendErrorResponse(ws, reqId, 405, "Method not allowed")
+            return
+        }
+
+        val reqBuilder = Request.Builder().url(parsedTarget)
+
+        try {
+            if (headersJson != null) {
+                val keys = headersJson.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val lower = k.lowercase(Locale.US)
+                    if (lower in setOf(
+                            "host", "content-length", "content-type", "accept-encoding",
+                            "connection", "transfer-encoding", "te", "upgrade",
+                            "keep-alive", "proxy-connection"
+                        )
+                    ) {
+                        continue
+                    }
+                    reqBuilder.header(k, headersJson.optString(k, ""))
+                }
+            }
+
+            val reqBytes = if (bodyB64.isNotEmpty()) Base64.decode(bodyB64, Base64.DEFAULT) else ByteArray(0)
+            if (method != "GET" && method != "HEAD") {
+                val contentType = headersJson?.optString("content-type", "")?.takeIf { it.isNotBlank() }
+                reqBuilder.method(method, reqBytes.toRequestBody(contentType?.toMediaTypeOrNull()))
+            } else {
+                reqBuilder.method(method, null)
+            }
+
+            val builtRequest = reqBuilder.build()
+            client.newCall(builtRequest).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    sendErrorResponse(ws, reqId, 502, "Router unreachable ($lockedRouterIp)")
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val source = resp.body?.source()
+                        val resBytes = if (source != null) {
+                            source.request(MAX_ROUTER_RESPONSE_BYTES.toLong() + 1L)
+                            val buf = source.buffer.readByteArray(
+                                minOf(source.buffer.size, MAX_ROUTER_RESPONSE_BYTES.toLong())
+                            )
+                            buf
+                        } else {
+                            ByteArray(0)
+                        }
+
+                        val resHeaders = JSONObject()
+                        for ((k, values) in resp.headers.toMultimap()) {
+                            val lower = k.lowercase(Locale.US)
+                            if (lower in setOf("content-encoding", "content-length", "transfer-encoding")) continue
+                            if (values.size > 1 || lower == "set-cookie") {
+                                val arr = JSONArray()
+                                values.forEach { arr.put(it) }
+                                resHeaders.put(k, arr)
+                            } else if (values.isNotEmpty()) {
+                                resHeaders.put(k, values.first())
+                            }
+                        }
+
+                        val resJson = JSONObject().apply {
+                            put("type", "http_response")
+                            put("reqId", reqId)
+                            put("status", resp.code)
+                            put("headers", resHeaders)
+                            put("bodyBase64", Base64.encodeToString(resBytes, Base64.NO_WRAP))
+                        }
+                        ws.send(resJson.toString())
+
+                        TunnelStateBus.update {
+                            it.copy(bytesUsed = it.bytesUsed + reqBytes.size + resBytes.size)
+                        }
+                    }
+                }
+            })
+        } catch (_: IllegalArgumentException) {
+            sendErrorResponse(ws, reqId, 400, "Blocked malformed request header")
+        }
+    }
+
+    private fun sendErrorResponse(ws: WebSocket, reqId: String, status: Int, msg: String) {
+        val errRes = JSONObject().apply {
+            put("type", "http_response")
+            put("reqId", reqId)
+            put("status", status)
+            put("headers", JSONObject().put("content-type", "text/plain"))
+            put("bodyBase64", Base64.encodeToString(msg.toByteArray(), Base64.NO_WRAP))
+        }
+        ws.send(errRes.toString())
+    }
+
+    private suspend fun requestNetworkAsync(
+        request: NetworkRequest,
+        timeoutMs: Long,
+        isWifi: Boolean
+    ): Network? = withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine { cont ->
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (cont.isActive) cont.resume(network)
+                }
+
+                override fun onUnavailable() {
+                    if (cont.isActive) cont.resume(null)
+                }
+            }
+
+            if (isWifi) {
+                wifiCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+                wifiCallback = callback
+            } else {
+                cellularCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+                cellularCallback = callback
+            }
+
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    connectivityManager.requestNetwork(request, callback, timeoutMs.toInt())
+                } else {
+                    connectivityManager.requestNetwork(request, callback)
+                }
+            } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
+    }
+
+    private fun failConnection(reason: String) {
+        cleanupResources()
+        TunnelStateBus.update {
+            it.copy(phase = TunnelPhase.ERROR, finishReason = reason)
+        }
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    private fun finishFromRemote(reason: String) {
+        stopping = true
+        cleanupResources()
+        TunnelStateBus.update {
+            it.copy(phase = TunnelPhase.FINISHED, finishReason = reason)
+        }
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    private fun stopTunnel(reason: String) {
+        stopping = true
+        try {
+            webSocket?.send(JSONObject().put("type", "stop_by_customer").toString())
+        } catch (_: Exception) {
+        }
+        cleanupResources()
+        TunnelStateBus.update {
+            it.copy(phase = TunnelPhase.FINISHED, finishReason = reason)
+        }
+        stopForegroundCompat()
+        stopSelf()
+    }
+
+    private fun cleanupResources() {
+        connectJob?.cancel()
+        connectJob = null
+        runCatching { webSocket?.close(1000, "Stopped") }
+        webSocket = null
+        wifiCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+        wifiCallback = null
+        cellularCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+        cellularCallback = null
+    }
+
+    private fun promoteToForeground(statusText: String) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, TunnelService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("$activeCompanyName Support")
+            .setContentText(statusText)
+            .setSmallIcon(R.drawable.ic_app_logo)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "Stop", stopIntent)
+            .build()
+
+        val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgType)
+    }
+
+    private fun stopForegroundCompat() {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Remote Router Support",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun nowTimeLabel(): String =
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopTunnel("Session timed out by system")
+    }
+
+    override fun onDestroy() {
+        cleanupResources()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+}
