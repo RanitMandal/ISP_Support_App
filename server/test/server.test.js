@@ -1352,4 +1352,114 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
     }
     assert.equal(gotHttp429, true);
   });
+
+  it('enforces proxy path traversal guards, CRLF header stripping, URL userinfo rejection, socket timeouts, invalid WS upgrades & zero stack leaks', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+
+    // 1. Verify bounded HTTP/TCP socket timeouts (Slowloris mitigation)
+    assert.ok(ctx.server.requestTimeout > 0 && ctx.server.requestTimeout <= 30000);
+    assert.ok(ctx.server.headersTimeout > 0 && ctx.server.headersTimeout <= 15000);
+    assert.ok(ctx.server.keepAliveTimeout > 0 && ctx.server.keepAliveTimeout <= 10000);
+    assert.ok(ctx.server.maxHeadersCount > 0 && ctx.server.maxHeadersCount <= 64);
+
+    // 2. Malformed JSON returns JSON 400 with zero internal stack trace / path disclosure
+    const malformedRes = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"username": ',
+    });
+    assert.equal(malformedRes.status, 400);
+    const malformedText = await malformedRes.text();
+    assert.ok(!malformedText.includes('node_modules'));
+    assert.equal(JSON.parse(malformedText).error, 'Malformed JSON body');
+
+    // 3. Reject URL credential/userinfo spoofing in white-label URLs
+    const userinfoRes = await fetch(`${ctx.baseUrl}/api/users/admin`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({ speedtestUrl: 'https://sundaram.co.in@evil.example/' }),
+    });
+    assert.equal(userinfoRes.status, 400);
+
+    // 4. Create session & test proxy path traversal + CRLF header stripping
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+        body: JSON.stringify({ customerName: 'Header Guard' }),
+      })
+    ).json();
+
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'http_request') {
+          phoneWs.send(
+            JSON.stringify({
+              type: 'http_response',
+              reqId: msg.reqId,
+              status: 200,
+              headers: {
+                'content-type': 'text/plain',
+                'x-router-note': "ok\r\nX-Injected-Header: forged",
+              },
+              bodyBase64: Buffer.from('ok').toString('base64'),
+            })
+          );
+        }
+      });
+    });
+
+    const travEncodedRes = await fetch(`${ctx.baseUrl}/r/${created.code}/sub/..%2Fetc/passwd`, {
+      headers: { Cookie: superCookie },
+    });
+    assert.equal(travEncodedRes.status, 400);
+
+    const rawTravStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: ctx.port,
+          method: 'GET',
+          path: `/r/${created.code}/%2e%2e/etc/passwd`,
+          headers: { Cookie: superCookie },
+        },
+        (res) => resolve(res.statusCode)
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(rawTravStatus, 400);
+
+    const crlfRes = await fetch(`${ctx.baseUrl}/r/${created.code}/status`, {
+      headers: { Cookie: superCookie },
+    });
+    assert.equal(crlfRes.status, 200);
+    assert.equal(crlfRes.headers.get('x-injected-header'), null);
+    assert.ok(!(crlfRes.headers.get('x-router-note') || '').includes('\n'));
+
+    // 5. Metacharacters & long query in history search complete fast without SQL/regex errors
+    const t0 = Date.now();
+    const metaHistRes = await fetch(
+      `${ctx.baseUrl}/api/sessions/history?q=${encodeURIComponent("' OR 1=1; -- " + 'a'.repeat(400))}`,
+      { headers: { Cookie: superCookie } }
+    );
+    assert.equal(metaHistRes.status, 200);
+    assert.ok(Date.now() - t0 < 200);
+
+    // 6. Unauthorized & unknown WebSocket upgrades fail/destroy immediately
+    const unknownWsClosed = await new Promise((resolve) => {
+      const wsBad = new WebSocket(`${ctx.wsBaseUrl}/ws/unknown`);
+      wsBad.on('error', () => resolve(true));
+      wsBad.on('close', () => resolve(true));
+    });
+    assert.equal(unknownWsClosed, true);
+
+    phoneWs.close();
+  });
 });

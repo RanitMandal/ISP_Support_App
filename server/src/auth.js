@@ -33,6 +33,9 @@ function sanitizeHttpsUrl(raw, fallback = '') {
   if (parsed.protocol !== 'https:') {
     throw new Error('URL must begin with https://');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('URL credentials are not allowed');
+  }
   return parsed.toString();
 }
 

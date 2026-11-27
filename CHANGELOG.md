@@ -20,16 +20,18 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 ## [Unreleased]
 
 ### Added
-- *(Track upcoming features here before tagging next release.)*
+- **Automated Static & Runtime Security Self-Check (`npm run security-check`):** Added [`server/scripts/security-check.js`](./server/scripts/security-check.js) verifying absence of `child_process`/`eval`/`Function`/SQL drivers and verifying HTTP socket timeout / header count caps.
+- **VPS L3/L4 Firewall & Kernel DDoS Hardening Guide:** Added [`server/SECURITY_HARDENING.md`](./server/SECURITY_HARDENING.md) covering ICMP, UDP, TCP SYN (`tcp_syncookies`), Slowloris, and Cloudflare Origin protection.
+- **Expanded Defensive Security Regression Suite:** Added test cases verifying proxy encoded/raw path traversal (`400`), CRLF header stripping, URL credential/userinfo phishing rejection (`400` server + `NetworkUtils.isSafeHttpsUrl` Android unit test), bounded HTTP timeouts, malformed JSON zero-stack-leak handling (`400`), metacharacter search query resilience, and invalid WebSocket upgrade cleanup.
 
 ### Changed
-- *(Track behavior/UI modifications here.)*
+- Tightened `isSafeProxyTargetPath()` in [`server/src/proxyHandler.js`](./server/src/proxyHandler.js) and `sanitizeHttpsUrl()` / `NetworkUtils.isSafeHttpsUrl()` in [`server/src/auth.js`](./server/src/auth.js) and [`NetworkUtils.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/NetworkUtils.kt) to block URL `user@host` credential spoofing and directory traversal at the proxy boundary.
 
 ### Upgraded
-- *(Track dependency, SDK, or performance upgrades here.)*
+- *(Track upcoming SDK/dependency upgrades here.)*
 
 ### Removed
-- *(Track deprecated or removed components here.)*
+- *(Track deprecated components here.)*
 
 ---
 

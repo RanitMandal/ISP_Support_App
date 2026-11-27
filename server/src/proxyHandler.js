@@ -418,11 +418,35 @@ function buildRouterReferer(rawReferer, routerIp, prefix) {
   }
 }
 
+function isSafeProxyTargetPath(targetPath) {
+  const s = String(targetPath || '');
+  if (!s.startsWith('/') || s.startsWith('//')) return false;
+  if (/[\x00-\x1F\x7F\\]/.test(s)) return false;
+  const pathPart = s.split('?')[0];
+  let decodedPath = pathPart;
+  try {
+    decodedPath = decodeURIComponent(pathPart);
+  } catch {
+    decodedPath = pathPart;
+  }
+  if (
+    pathPart.includes('..') ||
+    decodedPath.includes('..') ||
+    pathPart.toLowerCase().includes('%2e%2e')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Forwards an incoming Express HTTP request down the phone's WebSocket tunnel
  * and writes the router's HTTP response back to the technician's browser.
  */
 async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix = '' }) {
+  if (!isSafeProxyTargetPath(targetPath)) {
+    return res.status(400).send(renderStatusPage('Invalid Path', 'Blocked unsafe router request path.'));
+  }
   if (!session || session.status === 'ended') {
     return res.status(410).send(renderStatusPage('Session Ended', 'This remote router session has ended or expired.'));
   }

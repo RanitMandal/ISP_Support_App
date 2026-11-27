@@ -57,7 +57,9 @@ object NetworkUtils {
         if (trimmed.length > 512) return false
         return try {
             val uri = java.net.URI(trimmed)
-            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+            uri.scheme.equals("https", ignoreCase = true) &&
+                !uri.host.isNullOrBlank() &&
+                uri.userInfo == null
         } catch (_: Exception) {
             false
         }

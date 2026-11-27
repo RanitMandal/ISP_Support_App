@@ -66,6 +66,7 @@ class SecurityAndNetworkTest {
         assertTrue(NetworkUtils.isSafeHttpsUrl("https://selfcare.sundarambroadband.co.in"))
 
         assertFalse(NetworkUtils.isSafeHttpsUrl("http://insecure.example.com"))
+        assertFalse(NetworkUtils.isSafeHttpsUrl("https://trusted.co.in@evil.example"))
         assertFalse(NetworkUtils.isSafeHttpsUrl("javascript:alert(1)"))
         assertFalse(NetworkUtils.isSafeHttpsUrl("file:///etc/passwd"))
         assertFalse(NetworkUtils.isSafeHttpsUrl("content://com.android.contacts/data"))
