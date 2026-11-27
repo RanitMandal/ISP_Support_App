@@ -152,3 +152,12 @@ When updating an existing Linux VPS without overwriting live users, tokens, sess
 1. Build a clean deployment zip containing `server/src/`, `server/public/`, `server/test/`, `server/package.json`, and `server/package-lock.json` (**exclude `server/data/` and `server/node_modules/`**).
 2. Extract over the app directory on the VPS so existing `data/users.json`, `data/credit_ledger.json`, `data/session_history.json`, and `data/.session_secret` remain untouched.
 3. Run `npm ci --omit=dev && npm test && pm2 restart sundaram-relay` (or restart your systemd service).
+
+---
+
+## Release Notes & Version History
+
+Full version-by-version release notes (**Added**, **Changed**, **Upgraded**, **Removed**, **Security**, and **Verified** test/build records) are maintained in [`CHANGELOG.md`](./CHANGELOG.md).
+
+- **Latest Release:** [`v1.5.0`](./CHANGELOG.md#v150--2026-11-27) — Customer Callback Tickets, Router Vendor Auto-Detect, `+15m` Session Extend, Sound Chime, Live Wi-Fi Signal Meter, Pulsing Dot, Searchable History, Daily Non-Secret Backup, & DDoS/Security Test Suite.
+- **Previous Releases:** [`v1.4.1`](./CHANGELOG.md#v141--2026-11-27) (UI Overhaul + AnyDesk-style Server Status Bar) · [`v1.4.0`](./CHANGELOG.md#v140--2026-11-27) (Multi-Tenant Platform + Self-Care + Diagnostics + Deep Links).
