@@ -2,7 +2,7 @@
 
 A full-stack **Remote Router Support & Customer Self-Care Platform** built for **Sundaram Broadband** and white-label partner ISPs. Technicians generate a one-time 6-digit support code from the web portal and remotely manage customer home Wi-Fi routers / ONUs **even when the customer's broadband WAN link is offline** (by automatically routing tunnel traffic over Mobile Data while keeping Wi-Fi bound to the local LAN router).
 
-**Current Release:** Customer App **v1.4.0** (`versionCode 8`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`)
+**Current Release:** Customer App **v1.4.1** (`versionCode 9`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`)
 
 ---
 
@@ -57,6 +57,7 @@ A full-stack **Remote Router Support & Customer Self-Care Platform** built for *
   - Ended/cleaned sessions persist to `server/data/session_history.json` with modal viewer (`GET /api/sessions/history`) and formula-injection-safe **CSV Export** (`GET /api/sessions/history.csv`).
 
 ### 2. Customer Android App — *My Sundaram* (`android-app/`)
+- **Live AnyDesk / UltraViewer Server Status Bar (`MainActivity.kt`, `NetworkUtils.kt`):** Top-bar connection strip continuously monitors reachability & latency to the support server (`ONLINE` green / `CHECKING` amber / `OFFLINE` red) with automatic 14-second foreground heartbeat, active transport label (`Wi-Fi`, `Mobile Data`, or `Wi-Fi + Mobile Data`), and one-tap reconnect.
 - **Offline-Router Support (Split Networking):** Uses Android `ConnectivityManager.NetworkCallback` to keep Wi-Fi active for local router traffic while simultaneously bringing up Cellular Mobile Data to reach the support relay server.
 - **Radio Telemetry & Auto Troubleshooter (`NetworkUtils.kt`):**
   - Measures connected Wi-Fi SSID (via Prominent Disclosure optional Location prompt), signal RSSI (`dBm`) & band, gateway latency (`ms`), 4-probe gateway packet loss (`%`), and secondary LAN router discovery (`.1`, `.2`, `.10`, `.100`, `.254`).

@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_dark">#0B1220</color>
-    <color name="surface_dark">#141E33</color>
-    <color name="surface_elevated">#1C2942</color>
-    <color name="border_subtle">#273654</color>
+    <color name="bg_dark">#070D19</color>
+    <color name="surface_dark">#111B30</color>
+    <color name="surface_elevated">#182642</color>
+    <color name="border_subtle">#223354</color>
     <color name="primary_blue">#1D74FF</color>
     <color name="primary_blue_dark">#0F5AD6</color>
     <color name="green_ok">#22C55E</color>

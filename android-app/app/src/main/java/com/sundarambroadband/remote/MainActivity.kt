@@ -65,12 +65,22 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvServerHint: TextView
     private lateinit var btnLangToggle: TextView
+    private lateinit var cardServerConnection: View
+    private lateinit var viewServerStatusDot: View
+    private lateinit var tvServerConnTitle: TextView
+    private lateinit var tvServerConnSub: TextView
+    private lateinit var tvServerConnBadge: TextView
+    private lateinit var chipRouterReady: TextView
+    private lateinit var chipCloudReady: TextView
+
     private lateinit var cardNoticeBanner: View
     private lateinit var tvNoticeBannerText: TextView
     private lateinit var tvHeroTitle: TextView
     private lateinit var tvHeroDesc: TextView
     private lateinit var tvDiagTitle: TextView
     private lateinit var btnRefreshDiagnostics: TextView
+    private lateinit var tvLabelServerStatus: TextView
+    private lateinit var tvServerRowStatus: TextView
     private lateinit var tvLabelWifiNetwork: TextView
     private lateinit var tvLabelWifiSignal: TextView
     private lateinit var tvSignalBand: TextView
@@ -82,14 +92,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLabelInternetPath: TextView
 
     private lateinit var tvToolsTitle: TextView
-    private lateinit var btnToolSpeedtest: MaterialButton
-    private lateinit var btnToolSelfcare: MaterialButton
-    private lateinit var btnToolWhatsapp: MaterialButton
-    private lateinit var btnToolTroubleshooter: MaterialButton
-    private lateinit var btnToolPlans: MaterialButton
-    private lateinit var btnToolTv: MaterialButton
-    private lateinit var btnToolCall: MaterialButton
-    private lateinit var btnToolReferral: MaterialButton
+    private lateinit var btnToolSpeedtest: View
+    private lateinit var btnToolSelfcare: View
+    private lateinit var btnToolTroubleshooter: View
+    private lateinit var btnToolMoreServices: View
+    private lateinit var btnToolWhatsapp: View
+    private lateinit var btnToolCall: View
+    private lateinit var tvTileSpeedTitle: TextView
+    private lateinit var tvTileSelfcareTitle: TextView
+    private lateinit var tvTileFixTitle: TextView
+    private lateinit var tvTileMoreTitle: TextView
+    private lateinit var tvToolWhatsappLabel: TextView
+    private lateinit var tvToolCallLabel: TextView
     private lateinit var tvFooterTip: TextView
     private lateinit var btnPrivacyHome: TextView
 
@@ -137,6 +151,7 @@ class MainActivity : AppCompatActivity() {
     private var dualCellCallback: ConnectivityManager.NetworkCallback? = null
     private var dualWifiCallback: ConnectivityManager.NetworkCallback? = null
     private var dualRefreshJob: Job? = null
+    private var heartbeatJob: Job? = null
 
     private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -193,6 +208,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         startDualNetworkHold()
+        startServerHeartbeatLoop()
     }
 
     override fun onResume() {
@@ -206,6 +222,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
         stopDualNetworkHold()
         super.onStop()
     }
@@ -218,6 +236,14 @@ class MainActivity : AppCompatActivity() {
 
         tvServerHint = findViewById(R.id.tvServerHint)
         btnLangToggle = findViewById(R.id.btnLangToggle)
+        cardServerConnection = findViewById(R.id.cardServerConnection)
+        viewServerStatusDot = findViewById(R.id.viewServerStatusDot)
+        tvServerConnTitle = findViewById(R.id.tvServerConnTitle)
+        tvServerConnSub = findViewById(R.id.tvServerConnSub)
+        tvServerConnBadge = findViewById(R.id.tvServerConnBadge)
+        chipRouterReady = findViewById(R.id.chipRouterReady)
+        chipCloudReady = findViewById(R.id.chipCloudReady)
+
         cardNoticeBanner = findViewById(R.id.cardNoticeBanner)
         tvNoticeBannerText = findViewById(R.id.tvNoticeBannerText)
         tvHeroTitle = findViewById(R.id.tvHeroTitle)
@@ -231,6 +257,8 @@ class MainActivity : AppCompatActivity() {
 
         tvDiagTitle = findViewById(R.id.tvDiagTitle)
         btnRefreshDiagnostics = findViewById(R.id.btnRefreshDiagnostics)
+        tvLabelServerStatus = findViewById(R.id.tvLabelServerStatus)
+        tvServerRowStatus = findViewById(R.id.tvServerRowStatus)
         tvLabelWifiNetwork = findViewById(R.id.tvLabelWifiNetwork)
         tvLabelWifiSignal = findViewById(R.id.tvLabelWifiSignal)
         tvSignalBand = findViewById(R.id.tvSignalBand)
@@ -244,12 +272,16 @@ class MainActivity : AppCompatActivity() {
         tvToolsTitle = findViewById(R.id.tvToolsTitle)
         btnToolSpeedtest = findViewById(R.id.btnToolSpeedtest)
         btnToolSelfcare = findViewById(R.id.btnToolSelfcare)
-        btnToolWhatsapp = findViewById(R.id.btnToolWhatsapp)
         btnToolTroubleshooter = findViewById(R.id.btnToolTroubleshooter)
-        btnToolPlans = findViewById(R.id.btnToolPlans)
-        btnToolTv = findViewById(R.id.btnToolTv)
+        btnToolMoreServices = findViewById(R.id.btnToolMoreServices)
+        btnToolWhatsapp = findViewById(R.id.btnToolWhatsapp)
         btnToolCall = findViewById(R.id.btnToolCall)
-        btnToolReferral = findViewById(R.id.btnToolReferral)
+        tvTileSpeedTitle = findViewById(R.id.tvTileSpeedTitle)
+        tvTileSelfcareTitle = findViewById(R.id.tvTileSelfcareTitle)
+        tvTileFixTitle = findViewById(R.id.tvTileFixTitle)
+        tvTileMoreTitle = findViewById(R.id.tvTileMoreTitle)
+        tvToolWhatsappLabel = findViewById(R.id.tvToolWhatsappLabel)
+        tvToolCallLabel = findViewById(R.id.tvToolCallLabel)
         tvFooterTip = findViewById(R.id.tvFooterTip)
         btnPrivacyHome = findViewById(R.id.btnPrivacyHome)
 
@@ -287,14 +319,25 @@ class MainActivity : AppCompatActivity() {
                 .putString("app_lang", currentLang)
                 .apply()
             applyBrandingAndLanguageUi()
-            latestDiagnostics?.let { renderDiagnosticsSnapshot(it) }
+            val diag = latestDiagnostics
+            if (diag != null) {
+                renderDiagnosticsSnapshot(diag)
+            } else {
+                setServerStatusChecking()
+            }
         }
         btnRefreshDiagnostics.setOnClickListener {
             if (!NetworkUtils.hasLocationPermission(this) && latestDiagnostics?.wifiConnected == true) {
                 showLocationDisclosureDialog()
             } else {
+                setServerStatusChecking()
                 refreshDiagnostics()
             }
+        }
+        cardServerConnection.setOnClickListener {
+            setServerStatusChecking()
+            startDualNetworkHold()
+            refreshDiagnostics()
         }
         tvWifiName.setOnClickListener {
             if (!NetworkUtils.hasLocationPermission(this)) {
@@ -307,10 +350,11 @@ class MainActivity : AppCompatActivity() {
         }
         btnFixInternetPanel.setOnClickListener { showDualNetworkHelpDialog() }
         btnRetryDualNet.setOnClickListener {
+            setServerStatusChecking()
             tvDualNetGateStatus.text = "Reconnecting Wi-Fi & Mobile Data..."
             tvDualNetGateStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
             startDualNetworkHold()
-            scheduleDiagnosticsRefresh(500L)
+            scheduleDiagnosticsRefresh(450L)
         }
         btnStartRemoteLogin.setOnClickListener {
             val diag = latestDiagnostics
@@ -328,16 +372,10 @@ class MainActivity : AppCompatActivity() {
         btnToolSelfcare.setOnClickListener {
             WebPortalActivity.launch(this, currentStrings().toolSelfcare, brandSelfcareUrl)
         }
-        btnToolPlans.setOnClickListener {
-            WebPortalActivity.launch(this, currentStrings().toolPlans, brandPlansUrl)
-        }
-        btnToolTv.setOnClickListener {
-            WebPortalActivity.launch(this, currentStrings().toolTvOtt, brandTvOttUrl)
-        }
-        btnToolWhatsapp.setOnClickListener { openWhatsAppDiagnostics() }
         btnToolTroubleshooter.setOnClickListener { runAutoTroubleshooter() }
+        btnToolMoreServices.setOnClickListener { showMoreServicesDialog() }
+        btnToolWhatsapp.setOnClickListener { openWhatsAppDiagnostics() }
         btnToolCall.setOnClickListener { callSupportPhone() }
-        btnToolReferral.setOnClickListener { openWhatsAppNewConnection() }
         btnSendRouterPhoto.setOnClickListener { showPhotoPickerChooser() }
         btnPrivacyHome.setOnClickListener { showPrivacyPolicyDialog() }
 
@@ -609,6 +647,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderDiagnosticsSnapshot(diag: DiagnosticsSnapshot) {
         val strings = currentStrings()
+        renderServerConnectionState(
+            reachable = diag.serverReachable,
+            latencyMs = diag.serverLatencyMs,
+            pathLabel = diag.serverPathLabel
+        )
+
+        if (diag.routerReady) {
+            val lat = diag.routerLatencyMs?.let { " · ${it} ms" } ?: ""
+            chipRouterReady.text = "✓ ${diag.routerIp}$lat"
+            chipRouterReady.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+        } else {
+            chipRouterReady.text = if (diag.wifiConnected) "✕ Router IP" else "✕ No Wi-Fi"
+            chipRouterReady.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+        }
+
         tvWifiName.text = diag.wifiName
         val wifiColorRes = when {
             !diag.wifiConnected -> R.color.red_stop
@@ -1107,6 +1160,7 @@ class MainActivity : AppCompatActivity() {
         tvHeroDesc.text = s.heroDesc
         tvDiagTitle.text = s.diagTitle
         btnRefreshDiagnostics.text = s.btnRefresh
+        tvLabelServerStatus.text = s.labelServerStatus
         tvLabelWifiNetwork.text = s.labelWifiNetwork
         tvLabelWifiSignal.text = s.labelWifiSignal
         tvLabelGateway.text = s.labelGateway
@@ -1114,22 +1168,103 @@ class MainActivity : AppCompatActivity() {
         tvLabelPacketLoss.text = s.labelPacketLoss
         tvLabelMobileData.text = s.labelMobileData
         tvLabelInternetPath.text = s.labelInternetPath
+        btnFixInternetPanel.text = s.btnInternetSettings
         btnRetryDualNet.text = s.btnReconnectBoth
 
         tvToolsTitle.text = s.toolsTitle
-        btnToolSpeedtest.text = s.toolSpeedtest
-        btnToolSelfcare.text = s.toolSelfcare
-        btnToolWhatsapp.text = s.toolWhatsapp
-        btnToolTroubleshooter.text = s.toolTroubleshooter
-        btnToolPlans.text = s.toolPlans
-        btnToolTv.text = s.toolTvOtt
-        btnToolCall.text = if (brandSupportPhone == "+919932978787") s.toolCallSupport else "Call $brandSupportPhone"
-        btnToolReferral.text = s.toolNewConnection
+        tvTileSpeedTitle.text = s.toolSpeedtest
+        tvTileSelfcareTitle.text = s.toolSelfcare
+        tvTileFixTitle.text = s.toolTroubleshooter
+        tvTileMoreTitle.text = "${s.toolPlans} & TV"
+        tvToolWhatsappLabel.text = s.toolWhatsapp
+        tvToolCallLabel.text = if (brandSupportPhone == "+919932978787") s.toolCallSupport else "Call $brandSupportPhone"
         tvFooterTip.text = s.footerTip
         btnPrivacyHome.text = s.privacyPolicy
         btnSendRouterPhoto.text = s.btnSendOnuPhoto
         tvPhotoHint.text = s.noRouterPhotoHint
         btnStopNow.text = s.btnStopDisconnect
+    }
+
+    private fun setServerStatusChecking() {
+        val s = currentStrings()
+        cardServerConnection.setBackgroundResource(R.drawable.bg_status_warn)
+        viewServerStatusDot.setBackgroundResource(R.drawable.bg_dot_warn)
+        tvServerConnTitle.text = s.serverCheckingTitle
+        tvServerConnTitle.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+        tvServerConnSub.text = "Testing reachability over Wi-Fi & Mobile Data..."
+        tvServerConnBadge.text = s.serverCheckingBadge
+        tvServerConnBadge.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+        tvServerRowStatus.text = "Checking..."
+        tvServerRowStatus.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+        chipCloudReady.text = "• Server: Checking"
+        chipCloudReady.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
+    }
+
+    private fun renderServerConnectionState(reachable: Boolean, latencyMs: Long?, pathLabel: String) {
+        val s = currentStrings()
+        if (reachable) {
+            val msStr = "${latencyMs ?: 1} ms"
+            cardServerConnection.setBackgroundResource(R.drawable.bg_status_online)
+            viewServerStatusDot.setBackgroundResource(R.drawable.bg_dot_online)
+            tvServerConnTitle.text = s.serverOnlineTitle
+            tvServerConnTitle.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+            tvServerConnSub.text = "Ready for support · $msStr · $pathLabel"
+            tvServerConnBadge.text = s.serverOnlineBadge
+            tvServerConnBadge.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+            tvServerRowStatus.text = "Online ($msStr · $pathLabel)"
+            tvServerRowStatus.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+            chipCloudReady.text = "✓ Server: $msStr"
+            chipCloudReady.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
+        } else {
+            cardServerConnection.setBackgroundResource(R.drawable.bg_status_offline)
+            viewServerStatusDot.setBackgroundResource(R.drawable.bg_dot_offline)
+            tvServerConnTitle.text = s.serverOfflineTitle
+            tvServerConnTitle.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+            tvServerConnSub.text = "Tap to retry · Turn ON Mobile Data or check internet"
+            tvServerConnBadge.text = s.serverOfflineBadge
+            tvServerConnBadge.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+            tvServerRowStatus.text = "Offline"
+            tvServerRowStatus.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+            chipCloudReady.text = "✕ Server: Offline"
+            chipCloudReady.setTextColor(ContextCompat.getColor(this, R.color.red_stop))
+        }
+    }
+
+    private fun startServerHeartbeatLoop() {
+        heartbeatJob?.cancel()
+        heartbeatJob = lifecycleScope.launch {
+            while (true) {
+                delay(14_000L)
+                if (TunnelStateBus.state.value.phase == TunnelPhase.IDLE) {
+                    val (latencyMs, pathLabel) = withContext(Dispatchers.IO) {
+                        NetworkUtils.checkServerHeartbeat(this@MainActivity, heldCellularNetwork)
+                    }
+                    val reachable = latencyMs != null
+                    val prevReachable = latestDiagnostics?.serverReachable
+                    if (prevReachable != null && prevReachable != reachable) {
+                        refreshDiagnostics()
+                    } else {
+                        renderServerConnectionState(reachable, latencyMs, pathLabel)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showMoreServicesDialog() {
+        val s = currentStrings()
+        val items = arrayOf(s.toolPlans, s.toolTvOtt, s.toolNewConnection)
+        AlertDialog.Builder(this)
+            .setTitle("${brandCompanyName} Services")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> WebPortalActivity.launch(this, s.toolPlans, brandPlansUrl)
+                    1 -> WebPortalActivity.launch(this, s.toolTvOtt, brandTvOttUrl)
+                    2 -> openWhatsAppNewConnection()
+                }
+            }
+            .setNegativeButton(s.btnCancelConnect, null)
+            .show()
     }
 
     private fun fetchAppConfig() {

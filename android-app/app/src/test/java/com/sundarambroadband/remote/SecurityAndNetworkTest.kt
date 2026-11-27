@@ -55,5 +55,8 @@ class SecurityAndNetworkTest {
         assertEquals("Good", NetworkUtils.classifySignalDbm(-62))
         assertEquals("Fair", NetworkUtils.classifySignalDbm(-74))
         assertEquals("Weak", NetworkUtils.classifySignalDbm(-85))
+        assertEquals("Connected to Server", en.serverOnlineTitle)
+        assertEquals("Not Connected to Server", en.serverOfflineTitle)
+        assertEquals("ONLINE", en.serverOnlineBadge)
     }
 }

@@ -33,6 +33,8 @@ data class DiagnosticsSnapshot(
     val mobileDataConnected: Boolean,
     val mobileDataEnabledSetting: Boolean,
     val serverReachable: Boolean,
+    val serverLatencyMs: Long? = null,
+    val serverPathLabel: String = "Offline",
     val signalDbm: Int? = null,
     val signalQuality: String = "",
     val bandLabel: String = "",
@@ -394,7 +396,7 @@ object NetworkUtils {
         return sb.toString().trim()
     }
 
-    fun isLockedServerReachable(network: Network): Boolean {
+    fun measureLockedServerLatencyMs(network: Network?): Long? {
         repeat(2) { attempt ->
             try {
                 val client = EndpointVault.buildServerClient(
@@ -406,20 +408,49 @@ object NetworkUtils {
                     .url("${EndpointVault.httpsBaseUrl()}/api/health")
                     .get()
                     .build()
+                val start = System.currentTimeMillis()
                 client.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) return true
+                    if (resp.isSuccessful) {
+                        return (System.currentTimeMillis() - start).coerceAtLeast(1L)
+                    }
                 }
             } catch (_: Exception) {
                 if (attempt == 0) {
                     try {
-                        Thread.sleep(350L)
+                        Thread.sleep(250L)
                     } catch (_: InterruptedException) {
-                        return false
+                        return null
                     }
                 }
             }
         }
-        return false
+        return null
+    }
+
+    fun isLockedServerReachable(network: Network): Boolean {
+        return measureLockedServerLatencyMs(network) != null
+    }
+
+    /**
+     * Fast AnyDesk-style server heartbeat check returning Pair(latencyMsOrNull, activeTransportLabel).
+     */
+    fun checkServerHeartbeat(context: Context, heldCellNetwork: Network? = null): Pair<Long?, String> {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val wifiNet = findActiveWifiNetwork(cm)
+        val wifiHasInternet = wifiNet?.let {
+            cm.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        } == true
+        val cellNet = heldCellNetwork ?: findActiveCellularNetwork(cm)
+
+        val wifiMs = if (wifiNet != null && wifiHasInternet) measureLockedServerLatencyMs(wifiNet) else null
+        val cellMs = if (cellNet != null) measureLockedServerLatencyMs(cellNet) else null
+
+        return when {
+            wifiMs != null && cellMs != null -> Pair(wifiMs, "Wi-Fi + Mobile Data")
+            wifiMs != null -> Pair(wifiMs, "Wi-Fi")
+            cellMs != null -> Pair(cellMs, "Mobile Data")
+            else -> Pair(null, "Offline")
+        }
     }
 
     fun collectDiagnostics(context: Context, heldCellNetwork: Network? = null): DiagnosticsSnapshot {
@@ -443,11 +474,23 @@ object NetworkUtils {
         val cellNet = heldCellNetwork ?: findActiveCellularNetwork(cm)
         val mobileSettingOn = isMobileDataEnabledSetting(context)
 
-        val cellReachable = if (cellNet != null) isLockedServerReachable(cellNet) else false
-        val serverReachable = when {
-            cellReachable -> true
-            wifiNet != null && wifiHasInternet -> isLockedServerReachable(wifiNet)
-            else -> false
+        val cellLatencyMs = if (cellNet != null) measureLockedServerLatencyMs(cellNet) else null
+        val wifiServerLatencyMs = if (wifiNet != null && wifiHasInternet) {
+            measureLockedServerLatencyMs(wifiNet)
+        } else {
+            null
+        }
+        val serverReachable = cellLatencyMs != null || wifiServerLatencyMs != null
+        val serverLatencyMs = when {
+            wifiServerLatencyMs != null -> wifiServerLatencyMs
+            cellLatencyMs != null -> cellLatencyMs
+            else -> null
+        }
+        val serverPathLabel = when {
+            wifiServerLatencyMs != null && cellLatencyMs != null -> "Wi-Fi + Mobile Data"
+            wifiServerLatencyMs != null -> "Wi-Fi"
+            cellLatencyMs != null -> "Mobile Data"
+            else -> "Offline"
         }
 
         return DiagnosticsSnapshot(
@@ -457,9 +500,11 @@ object NetworkUtils {
             routerLatencyMs = ping,
             wifiHasInternet = wifiHasInternet,
             cellularInterfaceUp = cellNet != null,
-            mobileDataConnected = cellNet != null && cellReachable,
+            mobileDataConnected = cellNet != null && cellLatencyMs != null,
             mobileDataEnabledSetting = mobileSettingOn,
             serverReachable = serverReachable,
+            serverLatencyMs = serverLatencyMs,
+            serverPathLabel = serverPathLabel,
             signalDbm = radio.rssiDbm,
             signalQuality = radio.quality,
             bandLabel = radio.bandLabel,
