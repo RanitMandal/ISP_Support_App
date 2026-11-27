@@ -262,6 +262,25 @@ function escapeRegExp(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function detectRouterVendor({ targetPath = '', contentType = '', bodyBuffer = null, headers = {} } = {}) {
+  const pathLower = String(targetPath || '').toLowerCase();
+  const serverHdr = String((headers && headers.server) || '').toLowerCase();
+  const sample = Buffer.isBuffer(bodyBuffer) ? bodyBuffer.subarray(0, 6144).toString('latin1') : '';
+  const combined = `${pathLower}\n${serverHdr}\n${sample}`;
+
+  if (/gx\s*titanium|gx\s*group|\/boaform\/|\/cgi-bin\/login\.asp/i.test(combined)) return 'GX / Realtek ONT';
+  if (/syrotech/i.test(combined)) return 'Syrotech ONT';
+  if (/netlink/i.test(combined)) return 'Netlink ONT';
+  if (/tp-link|tplink|\/userRpm\//i.test(combined)) return 'TP-Link';
+  if (/tenda|\/goform\/getstatus/i.test(combined)) return 'Tenda';
+  if (/d-link|dlink/i.test(combined)) return 'D-Link';
+  if (/huawei|hg8\d+|eg8\d+/i.test(combined)) return 'Huawei ONT';
+  if (/nokia|g-2425|g-140/i.test(combined)) return 'Nokia ONT';
+  if (/zte|f660|f670/i.test(combined)) return 'ZTE ONT';
+  if (contentType && /text\/html/i.test(contentType) && /mikrotik|routeros|webfig/i.test(combined)) return 'MikroTik';
+  return '';
+}
+
 function escapeStatusHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -515,6 +534,18 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
       res.setHeader('Set-Cookie', collectedCookies);
     }
 
+    if (session.phoneMeta && !session.phoneMeta.routerBrand) {
+      const detectedBrand = detectRouterVendor({
+        targetPath,
+        contentType,
+        bodyBuffer: rawBodyBuf,
+        headers: routerRes.headers,
+      });
+      if (detectedBrand) {
+        store.updatePhoneMeta(session.code, { routerBrand: detectedBrand });
+      }
+    }
+
     const finalBody = prefix
       ? rewriteBodyForPrefix(rawBodyBuf, contentType, prefix, routerIp, req.headers)
       : rawBodyBuf;
@@ -558,6 +589,7 @@ function renderStatusPage(title, bodyHtml) {
 }
 
 module.exports = {
+  detectRouterVendor,
   extractSubdomainSessionId,
   forwardHttpToPhone,
   rewriteBodyForPrefix,

@@ -24,7 +24,9 @@
         </div>
         <div id="creditBadge" class="credit-pill">Tokens: --</div>
         <button id="btnOpenNewModal" class="btn btn-primary">+ Generate 6-digit code</button>
+        <button id="btnTickets" class="btn btn-ghost">Requests (0)</button>
         <button id="btnSessionHistory" class="btn btn-ghost">History</button>
+        <button id="btnSoundToggle" class="btn btn-ghost" title="Toggle audio chime when customer connects">Sound: On</button>
         <button id="btnNoticeBanner" class="btn btn-ghost hidden">Notice</button>
         <button id="btnManageUsers" class="btn btn-ghost hidden">Users &amp; Tokens</button>
         <button id="btnCreditLedger" class="btn btn-ghost">Token Log</button>
@@ -309,6 +311,17 @@
     </div>
   </div>
 
+  <!-- Customer Callback & Support Requests Modal -->
+  <div id="ticketsModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <h3>Customer Support Requests</h3>
+        <button id="btnCloseTicketsModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="ticketsList" class="log-list"></div>
+    </div>
+  </div>
+
   <!-- Persistent Session History & CSV Export Modal -->
   <div id="historyModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-xl">
@@ -318,6 +331,15 @@
           <button type="button" id="btnExportHistoryCsv" class="btn btn-primary btn-sm">Download CSV</button>
           <button id="btnCloseHistoryModal" class="icon-btn" aria-label="Close">&times;</button>
         </div>
+      </div>
+      <div class="filter-row">
+        <input id="historySearchInput" type="search" placeholder="Search customer, phone, 6-digit code, staff, or router IP..." />
+        <select id="historyStatusFilter" class="router-switch-select">
+          <option value="">All Status</option>
+          <option value="ended">Ended</option>
+          <option value="waiting">Waiting</option>
+          <option value="connected">Connected</option>
+        </select>
       </div>
       <div id="historyList" class="log-list"></div>
     </div>

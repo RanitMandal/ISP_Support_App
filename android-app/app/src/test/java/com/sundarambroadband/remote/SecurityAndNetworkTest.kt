@@ -59,4 +59,47 @@ class SecurityAndNetworkTest {
         assertEquals("Not Connected to Server", en.serverOfflineTitle)
         assertEquals("ONLINE", en.serverOnlineBadge)
     }
+
+    @Test
+    fun httpsPortalUrlAllowsOnlyValidHttpsAndBlocksScriptsOrLocalFiles() {
+        assertTrue(NetworkUtils.isSafeHttpsUrl("https://sundaram.speedtestcustom.com/"))
+        assertTrue(NetworkUtils.isSafeHttpsUrl("https://selfcare.sundarambroadband.co.in"))
+
+        assertFalse(NetworkUtils.isSafeHttpsUrl("http://insecure.example.com"))
+        assertFalse(NetworkUtils.isSafeHttpsUrl("javascript:alert(1)"))
+        assertFalse(NetworkUtils.isSafeHttpsUrl("file:///etc/passwd"))
+        assertFalse(NetworkUtils.isSafeHttpsUrl("content://com.android.contacts/data"))
+        assertFalse(NetworkUtils.isSafeHttpsUrl("intent://scan/#Intent;end"))
+        assertFalse(NetworkUtils.isSafeHttpsUrl("https://"))
+        assertFalse(NetworkUtils.isSafeHttpsUrl(""))
+        assertFalse(NetworkUtils.isSafeHttpsUrl(null))
+    }
+
+    @Test
+    fun troubleshootReportIncludesLanAndSignalDiagnostics() {
+        val snap = DiagnosticsSnapshot(
+            wifiConnected = true,
+            wifiName = "HomeFiber_5G",
+            routerIp = "192.168.1.1",
+            routerLatencyMs = 4L,
+            wifiHasInternet = false,
+            cellularInterfaceUp = true,
+            mobileDataConnected = true,
+            mobileDataEnabledSetting = true,
+            serverReachable = true,
+            serverLatencyMs = 28L,
+            serverPathLabel = "Mobile Data",
+            signalDbm = -79,
+            signalQuality = "Weak",
+            bandLabel = "5 GHz",
+            packetLossPct = 25,
+            secondaryRouters = listOf("192.168.1.254")
+        )
+        val report = NetworkUtils.buildTroubleshootReport(snap)
+        assertTrue(report.contains("HomeFiber_5G"))
+        assertTrue(report.contains("-79 dBm"))
+        assertTrue(report.contains("192.168.1.254"))
+        assertTrue(report.contains("25% loss"))
+        assertTrue(report.contains("Mobile Data Backup: Ready"))
+    }
 }

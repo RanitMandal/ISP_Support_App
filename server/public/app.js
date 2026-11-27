@@ -1,11 +1,15 @@
 const state = {
   user: null,
   sessions: [],
+  tickets: [],
   lanIps: [],
   wildcardDomain: null,
   ws: null,
   usersCache: [],
   pendingLogoDataUrl: undefined,
+  soundEnabled: localStorage.getItem('sb_sound') !== '0',
+  knownConnectedCodes: new Set(),
+  firstSnapshotLoaded: false,
 };
 
 const el = {
@@ -18,6 +22,8 @@ const el = {
   creditBadge: document.getElementById('creditBadge'),
   lanInfoText: document.getElementById('lanInfoText'),
   loggedUserBadge: document.getElementById('loggedUserBadge'),
+  btnTickets: document.getElementById('btnTickets'),
+  btnSoundToggle: document.getElementById('btnSoundToggle'),
   btnSessionHistory: document.getElementById('btnSessionHistory'),
   btnNoticeBanner: document.getElementById('btnNoticeBanner'),
   btnManageUsers: document.getElementById('btnManageUsers'),
@@ -78,7 +84,11 @@ const el = {
   photoModal: document.getElementById('photoModal'),
   photoTitle: document.getElementById('photoTitle'),
   photoGallery: document.getElementById('photoGallery'),
+  ticketsModal: document.getElementById('ticketsModal'),
+  ticketsList: document.getElementById('ticketsList'),
   historyModal: document.getElementById('historyModal'),
+  historySearchInput: document.getElementById('historySearchInput'),
+  historyStatusFilter: document.getElementById('historyStatusFilter'),
   historyList: document.getElementById('historyList'),
   ledgerModal: document.getElementById('ledgerModal'),
   ledgerList: document.getElementById('ledgerList'),
@@ -261,9 +271,16 @@ function render() {
                 )
                 .join('')}</select>`
             : '';
+        const vendorPill = meta.routerBrand
+          ? `<span class="vendor-pill">${escapeHtml(meta.routerBrand)}</span>`
+          : '';
         const photoBtn =
           Number(s.photoCount || 0) > 0
             ? `<button class="btn btn-ghost btn-sm" onclick="openPhotoModal('${s.code}')">ONU Photo (${s.photoCount})</button>`
+            : '';
+        const extendBtn =
+          Number(s.extendCount || 0) < 2
+            ? `<button class="btn btn-ghost btn-sm" onclick="extendSession('${s.code}')" title="Extend session +15 minutes">+15m</button>`
             : '';
 
         return `
@@ -271,7 +288,7 @@ function render() {
             <div class="connected-main">
               <span class="status-indicator"></span>
               <div>
-                <div class="customer-title">${customerLabel} ${signalPill}</div>
+                <div class="customer-title">${customerLabel} ${vendorPill} ${signalPill}</div>
                 <div class="customer-meta">
                   Connected · router <strong>${escapeHtml(meta.routerIp || '192.168.0.1')}</strong>
                   · ${escapeHtml(meta.wifiName || 'Wi-Fi')}
@@ -286,6 +303,7 @@ function render() {
               <span class="timer-badge" data-expires="${s.expiresAt}">${formatTimer(s.secondsLeft)}</span>
               ${routerSwitcher}
               ${photoBtn}
+              ${extendBtn}
               <button class="btn btn-ghost btn-sm" onclick="openLogModal('${s.code}')">Activity</button>
               <a class="btn btn-primary btn-sm" href="${routerUrl}" target="_blank" rel="noopener">Open router</a>
               <button class="btn btn-danger-outline btn-sm" onclick="endSession('${s.code}')">End</button>
@@ -347,6 +365,85 @@ async function apiFetch(url, opts = {}) {
   return res;
 }
 
+function playConnectChime() {
+  if (!state.soundEnabled) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    [587.33, 880].forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.08, ctx.currentTime + i * 0.12);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.12 + 0.18);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + i * 0.12);
+      osc.stop(ctx.currentTime + i * 0.12 + 0.19);
+    });
+  } catch {
+    // Ignore browser autoplay restrictions
+  }
+}
+
+function updateTicketBadge() {
+  const openCount = (state.tickets || []).filter((t) => t.status === 'open').length;
+  el.btnTickets.textContent = `Requests (${openCount})`;
+}
+
+function renderTicketsList() {
+  const list = state.tickets || [];
+  if (!list.length) {
+    el.ticketsList.innerHTML = '<div class="empty-state">No customer callback or support requests yet.</div>';
+    return;
+  }
+  el.ticketsList.innerHTML = list
+    .map((t) => {
+      const d = t.diagnostics || {};
+      const dt = new Date(t.createdAt).toLocaleString();
+      const diagSummary = [
+        d.wifiName ? d.wifiName : '',
+        d.routerIp ? d.routerIp : '',
+        d.signalDbm !== null && d.signalDbm !== undefined ? `${d.signalDbm} dBm` : '',
+        d.packetLossPct !== null && d.packetLossPct !== undefined ? `Loss ${d.packetLossPct}%` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const pillCls = t.status === 'open' ? 'waiting' : t.status === 'in_progress' ? 'connected' : 'ended';
+      const photoBtn = t.hasPhoto
+        ? `<button class="btn btn-ghost btn-sm" onclick="viewTicketPhoto('${escapeHtml(t.id)}')">Photo</button>`
+        : '';
+      const codeInfo = t.assignedCode
+        ? `<span class="code-chip">${formatCode(t.assignedCode)}</span>`
+        : `<button class="btn btn-primary btn-sm" onclick="createCodeFromTicket('${escapeHtml(t.id)}')">Issue Code</button>`;
+      const resolveBtn =
+        t.status !== 'resolved'
+          ? `<button class="btn btn-ghost btn-sm" onclick="setTicketStatus('${escapeHtml(t.id)}', 'resolved')">Resolve</button>`
+          : '';
+
+      return `
+        <div class="ticket-row">
+          <div>
+            <strong>${escapeHtml(t.customerName)}</strong>
+            <span class="badge-muted">${escapeHtml(t.phone)}</span>
+            <span class="pill ${pillCls}">${escapeHtml(t.issue)}</span>
+            <span class="pill ${pillCls}">${escapeHtml(t.status)}</span>
+            ${t.notes ? `<div class="history-meta">${escapeHtml(t.notes)}</div>` : ''}
+            <div class="history-meta">${escapeHtml(dt)} · ${escapeHtml(t.id)}${diagSummary ? ` · ${escapeHtml(diagSummary)}` : ''}</div>
+          </div>
+          <div class="ticket-actions">
+            ${photoBtn}
+            ${codeInfo}
+            ${resolveBtn}
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 function connectPanelSocket() {
   const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${wsProto}//${window.location.host}/ws/panel`);
@@ -361,10 +458,28 @@ function connectPanelSocket() {
     try {
       const data = JSON.parse(event.data);
       if (data.type === 'snapshot') {
-        state.sessions = data.sessions || [];
+        const nextSessions = data.sessions || [];
+        const connectedNow = nextSessions.filter((s) => s.status === 'connected');
+        if (state.firstSnapshotLoaded) {
+          for (const s of connectedNow) {
+            if (!state.knownConnectedCodes.has(s.code)) {
+              playConnectChime();
+              showToast(`${s.customerName} connected (${formatCode(s.code)})`);
+              break;
+            }
+          }
+        }
+        state.knownConnectedCodes = new Set(connectedNow.map((s) => s.code));
+        state.firstSnapshotLoaded = true;
+        state.sessions = nextSessions;
+        state.tickets = data.tickets || [];
         state.lanIps = data.lanIps || [];
         state.wildcardDomain = data.wildcardDomain || null;
         if (data.user) state.user = data.user;
+        updateTicketBadge();
+        if (!el.ticketsModal.classList.contains('hidden')) {
+          renderTicketsList();
+        }
         render();
       }
     } catch {
@@ -399,6 +514,55 @@ window.copyCode = async (code) => {
 window.endSession = async (code) => {
   await apiFetch(`/api/sessions/${code}/end`, { method: 'POST' });
   showToast(`Session ${formatCode(code)} ended`);
+};
+
+window.extendSession = async (code) => {
+  const res = await apiFetch(`/api/sessions/${code}/extend`, { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) {
+    showToast(data.error || 'Could not extend session');
+    return;
+  }
+  showToast(`Extended ${formatCode(code)} by +15 minutes`);
+};
+
+window.createCodeFromTicket = async (id) => {
+  const res = await apiFetch(`/api/tickets/${encodeURIComponent(id)}/create-code`, { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) {
+    showToast(data.error || 'Could not issue code');
+    return;
+  }
+  showToast(`Issued code ${formatCode(data.session.code)} for ${id}`);
+  const fresh = await (await apiFetch('/api/tickets')).json();
+  state.tickets = fresh.tickets || [];
+  updateTicketBadge();
+  renderTicketsList();
+};
+
+window.setTicketStatus = async (id, status) => {
+  const res = await apiFetch(`/api/tickets/${encodeURIComponent(id)}/status`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status }),
+  });
+  if (res.ok) {
+    showToast(`Ticket ${id} marked ${status}`);
+    const fresh = await (await apiFetch('/api/tickets')).json();
+    state.tickets = fresh.tickets || [];
+    updateTicketBadge();
+    renderTicketsList();
+  }
+};
+
+window.viewTicketPhoto = (id) => {
+  el.photoTitle.textContent = `Ticket Photo — ${id}`;
+  el.photoGallery.innerHTML = `
+    <div class="photo-card">
+      <img src="/api/tickets/${encodeURIComponent(id)}/photo?t=${Date.now()}" alt="Ticket ONU Photo" class="photo-preview" />
+    </div>
+  `;
+  el.photoModal.classList.remove('hidden');
 };
 
 window.freeSession = async (code) => {
@@ -775,15 +939,17 @@ document.getElementById('btnCloseRechargeModal').onclick = () => el.rechargeModa
 document.getElementById('btnCancelRechargeModal').onclick = () => el.rechargeModal.classList.add('hidden');
 
 async function loadSessionHistory() {
-  const res = await apiFetch('/api/sessions/history?limit=150');
+  const q = encodeURIComponent((el.historySearchInput && el.historySearchInput.value.trim()) || '');
+  const st = encodeURIComponent((el.historyStatusFilter && el.historyStatusFilter.value) || '');
+  const res = await apiFetch(`/api/sessions/history?limit=150&q=${q}&status=${st}`);
   const data = await res.json();
-  const entries = data.entries || [];
+  const entries = data.history || data.entries || [];
   el.historyList.innerHTML = entries.length
     ? entries
         .map((e) => {
           const dt = new Date(e.endedAt || e.createdAt).toLocaleString();
           const sigText =
-            e.signalDbm !== null && e.signalDbm !== undefined ? ` · ${e.signalDbm} dBm (${e.signalQuality || ''})` : '';
+            e.signalDbm !== null && e.signalDbm !== undefined ? ` · ${e.signalDbm} dBm` : '';
           return `
             <div class="history-row">
               <div>
@@ -795,14 +961,39 @@ async function loadSessionHistory() {
               </div>
               <div style="text-align:right;">
                 <div>${formatBytes(e.bytesUsed || 0)}</div>
-                <div class="hint">${e.durationSec || 0}s</div>
+                <div class="hint">${e.connectedAt && e.endedAt ? Math.max(0, Math.round((e.endedAt - e.connectedAt) / 1000)) : 0}s</div>
               </div>
             </div>
           `;
         })
         .join('')
-    : '<div class="empty-state">No completed session history yet.</div>';
+    : '<div class="empty-state">No matching session history found.</div>';
 }
+
+el.btnSoundToggle.textContent = state.soundEnabled ? 'Sound: On' : 'Sound: Muted';
+el.btnSoundToggle.onclick = () => {
+  state.soundEnabled = !state.soundEnabled;
+  localStorage.setItem('sb_sound', state.soundEnabled ? '1' : '0');
+  el.btnSoundToggle.textContent = state.soundEnabled ? 'Sound: On' : 'Sound: Muted';
+  if (state.soundEnabled) playConnectChime();
+};
+
+el.btnTickets.onclick = async () => {
+  el.ticketsModal.classList.remove('hidden');
+  renderTicketsList();
+  try {
+    const fresh = await (await apiFetch('/api/tickets')).json();
+    state.tickets = fresh.tickets || [];
+    updateTicketBadge();
+    renderTicketsList();
+  } catch {
+    // Ignore transient reload error
+  }
+};
+document.getElementById('btnCloseTicketsModal').onclick = () => el.ticketsModal.classList.add('hidden');
+
+el.historySearchInput.oninput = () => loadSessionHistory();
+el.historyStatusFilter.onchange = () => loadSessionHistory();
 
 document.getElementById('btnCloseBrandingModal').onclick = () => el.brandingModal.classList.add('hidden');
 document.getElementById('btnCancelBrandingModal').onclick = () => el.brandingModal.classList.add('hidden');

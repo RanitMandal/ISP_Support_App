@@ -2,7 +2,7 @@
 
 A full-stack **Remote Router Support & Customer Self-Care Platform** built for **Sundaram Broadband** and white-label partner ISPs. Technicians generate a one-time 6-digit support code from the web portal and remotely manage customer home Wi-Fi routers / ONUs **even when the customer's broadband WAN link is offline** (by automatically routing tunnel traffic over Mobile Data while keeping Wi-Fi bound to the local LAN router).
 
-**Current Release:** Customer App **v1.4.1** (`versionCode 9`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`)
+**Current Release:** Customer App **v1.5.0** (`versionCode 10`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`)
 
 ---
 
@@ -52,16 +52,14 @@ A full-stack **Remote Router Support & Customer Self-Care Platform** built for *
   - Shows customer Wi-Fi signal strength (`dBm` + quality), band (`2.4 / 5 / 6 GHz`), link speed (`Mbps`), and gateway packet loss (`%`).
   - Displays discovered secondary LAN routers on the same `/24` subnet with live target switching (`POST /api/sessions/:code/target-router`).
   - Receives temporary JPEG/PNG ONU/router LED photos uploaded during sessions (`GET /api/sessions/:code/photo/:index`).
-- **WhatsApp 1-Tap Deep Links & Persistent History:**
-  - Web panel includes one-click **WhatsApp** & **Copy link** buttons pointing to `/open/:code` (launches `mysundaram://open?code=XXXXXX`).
-  - Ended/cleaned sessions persist to `server/data/session_history.json` with modal viewer (`GET /api/sessions/history`) and formula-injection-safe **CSV Export** (`GET /api/sessions/history.csv`).
+- **WhatsApp 1-Tap Deep Links, Support Queue & Persistent History:**
+  - Web panel includes one-click **WhatsApp** & **Copy link** buttons pointing to `/open/:code` (`mysundaram://open?code=XXXXXX`), live **Customer Support Requests** (`POST /api/tickets` -> `GET /api/tickets` -> 1-click `Issue Code`), auto-detected router vendor pill (`routerBrand`), **`+15m` Extend Session** (`POST /api/sessions/:code/extend`), browser connect chime toggle, and searchable session history + OWASP formula-safe CSV export + daily automatic non-secret backups (`server/src/backup.js`).
 
 ### 2. Customer Android App — *My Sundaram* (`android-app/`)
-- **Live AnyDesk / UltraViewer Server Status Bar (`MainActivity.kt`, `NetworkUtils.kt`):** Top-bar connection strip continuously monitors reachability & latency to the support server (`ONLINE` green / `CHECKING` amber / `OFFLINE` red) with automatic 14-second foreground heartbeat, active transport label (`Wi-Fi`, `Mobile Data`, or `Wi-Fi + Mobile Data`), and one-tap reconnect.
+- **Live AnyDesk / UltraViewer Server Status Bar (`MainActivity.kt`, `NetworkUtils.kt`):** Top-bar connection strip continuously monitors reachability & latency to the support server (`ONLINE` pulsing green / `CHECKING` amber / `OFFLINE` red) with automatic 14-second foreground heartbeat, active transport label (`Wi-Fi`, `Mobile Data`, or `Wi-Fi + Mobile Data`), remembered reseller logo continuity, and configurable **App Update Banner** (`/api/app-config`).
 - **Offline-Router Support (Split Networking):** Uses Android `ConnectivityManager.NetworkCallback` to keep Wi-Fi active for local router traffic while simultaneously bringing up Cellular Mobile Data to reach the support relay server.
-- **Radio Telemetry & Auto Troubleshooter (`NetworkUtils.kt`):**
-  - Measures connected Wi-Fi SSID (via Prominent Disclosure optional Location prompt), signal RSSI (`dBm`) & band, gateway latency (`ms`), 4-probe gateway packet loss (`%`), and secondary LAN router discovery (`.1`, `.2`, `.10`, `.100`, `.254`).
-  - Includes a **1-Tap Auto Fix Check** report with instant **WhatsApp Support** handoff containing live diagnostic telemetry.
+- **Radio Telemetry, Live Signal Meter & Request Callback (`NetworkUtils.kt`, `MainActivity.kt`):**
+  - Measures connected Wi-Fi SSID (optional Prominent Disclosure Location prompt), signal RSSI (`dBm`) & band, gateway latency (`ms`), 4-probe gateway packet loss (`%`), `/24` secondary LAN router discovery, a room-by-room **Live Wi-Fi Signal Meter**, **Auto Fix Check**, and direct **Request Callback / Support Ticket** submission.
 - **Built-in Customer Self-Care & Speedtest (`WebPortalActivity.kt`):**
   - HTTPS-only in-app WebView (strictly blocks `http://`, `file://`, `content://`, `javascript:` schemes) for **Speed Test**, **Pay Bill / Self-Care**, **Fiber Plans**, and **TV & OTT**.
   - Direct **Call Support** (`ACTION_DIAL`, no `CALL_PHONE` permission) and **Refer / New Connection** inquiry via WhatsApp.

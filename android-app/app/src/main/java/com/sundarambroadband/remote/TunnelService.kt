@@ -348,6 +348,14 @@ class TunnelService : Service() {
                     }
                 }
             }
+            "session_extended" -> {
+                val nextExpiry = json.optLong("expiresAt", TunnelStateBus.state.value.expiresAtMs)
+                if (nextExpiry > 0L) {
+                    TunnelStateBus.update {
+                        it.copy(expiresAtMs = nextExpiry)
+                    }
+                }
+            }
             "session_ended" -> {
                 val reason = json.optString("reason", "Session ended")
                 finishFromRemote(reason)

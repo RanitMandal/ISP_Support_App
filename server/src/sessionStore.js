@@ -92,6 +92,10 @@ function sanitizePhoneMeta(meta = {}, current = {}) {
       meta.packetLossPct !== undefined
         ? sanitizeIntRange(meta.packetLossPct, 0, 100, null)
         : current.packetLossPct ?? null,
+    routerBrand:
+      meta.routerBrand !== undefined
+        ? sanitizeShortText(meta.routerBrand, current.routerBrand || '', 40)
+        : current.routerBrand || '',
     secondaryRouters: sanitizeSecondaryRouters(
       meta.secondaryRouters,
       routerIp,
@@ -183,8 +187,26 @@ class SessionStore {
     this.saveHistory();
   }
 
-  getHistory(limit = 300) {
-    return this.history.slice(0, limit);
+  getHistory(limitOrOpts = 300) {
+    const opts =
+      typeof limitOrOpts === 'object' && limitOrOpts !== null
+        ? limitOrOpts
+        : { limit: limitOrOpts };
+    const limit = Math.max(1, Math.min(2000, Number(opts.limit || 300)));
+    const q = String(opts.q || '').trim().toLowerCase();
+    const status = String(opts.status || '').trim().toLowerCase();
+
+    let rows = this.history;
+    if (status && ['waiting', 'connected', 'ended'].includes(status)) {
+      rows = rows.filter((h) => String(h.status || '').toLowerCase() === status);
+    }
+    if (q) {
+      rows = rows.filter((h) =>
+        [h.customerName, h.customerId, h.code, h.createdBy, h.ownerAdmin, h.routerIp, h.wifiName]
+          .some((field) => String(field || '').toLowerCase().includes(q))
+      );
+    }
+    return rows.slice(0, limit);
   }
 
   subscribe(fn) {
@@ -263,9 +285,11 @@ class SessionStore {
         bandLabel: '',
         linkSpeedMbps: null,
         packetLossPct: null,
+        routerBrand: '',
         secondaryRouters: [],
       },
       bytesUsed: 0,
+      extendCount: 0,
       activityLogs: [],
       photos: [],
       phoneClaimed: false,
@@ -329,6 +353,31 @@ class SessionStore {
     const session = this.getByCode(code);
     if (!session) return null;
     session.phoneMeta = sanitizePhoneMeta(meta, session.phoneMeta);
+    this.emitChange('session_updated', session);
+    return session;
+  }
+
+  extendSession(code, extraMinutes = 15) {
+    const session = this.getByCode(code);
+    if (!session || session.status === 'ended') {
+      throw new Error('Active session not found');
+    }
+    if ((session.extendCount || 0) >= 2) {
+      throw new Error('Maximum 2 extensions reached for this session');
+    }
+    const mins = Math.max(5, Math.min(30, Math.floor(Number(extraMinutes) || 15)));
+    const now = Date.now();
+    const baseTime = Math.max(now, session.expiresAt);
+    session.expiresAt = Math.min(now + 120 * 60 * 1000, baseTime + mins * 60 * 1000);
+    session.extendCount = (session.extendCount || 0) + 1;
+    this.addActivity(session, `Extended session by +${mins} minutes`);
+    if (session.ws && session.ws.readyState === 1) {
+      try {
+        session.ws.send(JSON.stringify({ type: 'session_extended', expiresAt: session.expiresAt, extraMinutes: mins }));
+      } catch {
+        // Ignore send failure
+      }
+    }
     this.emitChange('session_updated', session);
     return session;
   }
@@ -497,6 +546,7 @@ class SessionStore {
       activityLogs: session.activityLogs,
       photoCount: (session.photos || []).length,
       latestPhotoAt: session.photos && session.photos[0] ? session.photos[0].timestamp : null,
+      extendCount: session.extendCount || 0,
       secondaryRouters: (session.phoneMeta && session.phoneMeta.secondaryRouters) || [],
     };
   }

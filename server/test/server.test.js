@@ -17,10 +17,11 @@ async function startTestServer(options = {}) {
     defaultAdminUser: 'admin',
     defaultAdminPass: 'sundaram@2026',
   });
-  const store = new SessionStore({ durationMinutes: options.durationMinutes || 30 });
-  const { server, store: activeStore } = createAppServer({
+  const store = new SessionStore({ durationMinutes: options.durationMinutes || 30, dataDir: tmpDir });
+  const { server, store: activeStore, tickets } = createAppServer({
     store,
     auth,
+    dataDir: tmpDir,
     wildcardDomain: options.wildcardDomain || '',
     publicProtocol: options.publicProtocol || 'http',
   });
@@ -30,6 +31,7 @@ async function startTestServer(options = {}) {
     server,
     store: activeStore,
     auth,
+    tickets,
     tmpDir,
     baseUrl: `http://127.0.0.1:${addr.port}`,
     wsBaseUrl: `ws://127.0.0.1:${addr.port}`,
@@ -1136,5 +1138,218 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
     assert.ok(csvText.includes(`"'=CMD|calc"`), 'CSV must prefix formula-leading cell values');
 
     phoneWs.close();
+  });
+
+  it('supports callback tickets, router brand auto-detection, session extend (+15m), history search, appUpdate & daily non-secret backup', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+    await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({ username: 'tenant_a', password: 'password123', role: 'admin', credits: 3 }),
+    });
+    await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({ username: 'tenant_b', password: 'password123', role: 'admin', credits: 3 }),
+    });
+    const cookieA = await loginAsStaff(ctx.baseUrl, 'tenant_a', 'password123');
+    const cookieB = await loginAsStaff(ctx.baseUrl, 'tenant_b', 'password123');
+
+    const tinyPngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    // 1. Submit ticket scoped to tenant_a with diagnostics + PNG photo + XSS attempt in name
+    const tktRes = await fetch(`${ctx.baseUrl}/api/tickets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: 'Ramesh <img src=x onerror=alert(1)>',
+        phone: '+91 9876543210',
+        issue: 'No Internet / Red LOS',
+        notes: 'Red LOS blinking since morning',
+        resellerAdmin: 'tenant_a',
+        photoBase64: tinyPngB64,
+        diagnostics: { wifiName: 'HomeFiber', routerIp: '192.168.1.1', signalDbm: -61, packetLossPct: 0 },
+      }),
+    });
+    assert.equal(tktRes.status, 201);
+    const tktJson = await tktRes.json();
+    const ticketId = tktJson.ticket.id;
+    assert.ok(!tktJson.ticket.customerName.includes('<'));
+
+    // Tenant isolation: tenant_b cannot see, read photo, or issue code for tenant_a ticket
+    const listB = await (await fetch(`${ctx.baseUrl}/api/tickets`, { headers: { Cookie: cookieB } })).json();
+    assert.equal(listB.tickets.length, 0);
+    assert.equal((await fetch(`${ctx.baseUrl}/api/tickets/${ticketId}/photo`, { headers: { Cookie: cookieB } })).status, 403);
+    assert.equal((await fetch(`${ctx.baseUrl}/api/tickets/${ticketId}/create-code`, { method: 'POST', headers: { Cookie: cookieB } })).status, 403);
+
+    // Owner tenant_a sees ticket & photo, issues 6-digit code
+    assert.equal((await fetch(`${ctx.baseUrl}/api/tickets/${ticketId}/photo`, { headers: { Cookie: cookieA } })).status, 200);
+    const issueRes = await fetch(`${ctx.baseUrl}/api/tickets/${ticketId}/create-code`, {
+      method: 'POST',
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(issueRes.status, 201);
+    const issueJson = await issueRes.json();
+    const code = issueJson.session.code;
+    assert.equal(issueJson.ticket.status, 'in_progress');
+    assert.equal(issueJson.ticket.assignedCode, code);
+
+    // 2. Attach phone, detect GX / Realtek ONT brand via proxy, extend session max 2x
+    let extendedEvents = 0;
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${code}`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'session_extended') extendedEvents++;
+        if (msg.type === 'http_request') {
+          phoneWs.send(
+            JSON.stringify({
+              type: 'http_response',
+              reqId: msg.reqId,
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+              bodyBase64: Buffer.from('<html><title>GX Titanium ONT</title><body><form action="/boaform/login"></form></body></html>').toString('base64'),
+            })
+          );
+        }
+      });
+    });
+
+    await fetch(`${ctx.baseUrl}/r/${code}/cgi-bin/login.asp`, { headers: { Cookie: cookieA } });
+    assert.equal(ctx.store.getByCode(code).phoneMeta.routerBrand, 'GX / Realtek ONT');
+
+    assert.equal((await fetch(`${ctx.baseUrl}/api/sessions/${code}/extend`, { method: 'POST', headers: { Cookie: cookieA } })).status, 200);
+    assert.equal((await fetch(`${ctx.baseUrl}/api/sessions/${code}/extend`, { method: 'POST', headers: { Cookie: cookieA } })).status, 200);
+    assert.equal((await fetch(`${ctx.baseUrl}/api/sessions/${code}/extend`, { method: 'POST', headers: { Cookie: cookieA } })).status, 400);
+    assert.equal((await fetch(`${ctx.baseUrl}/api/sessions/${code}/extend`, { method: 'POST', headers: { Cookie: cookieB } })).status, 403);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(extendedEvents, 2);
+
+    // 3. Search history & verify daily backup folder excludes .session_secret
+    await fetch(`${ctx.baseUrl}/api/sessions/${code}/end`, { method: 'POST', headers: { Cookie: cookieA } });
+    const searchHist = await (await fetch(`${ctx.baseUrl}/api/sessions/history?q=Ramesh&status=ended`, { headers: { Cookie: cookieA } })).json();
+    assert.equal(searchHist.history.length, 1);
+    const missHist = await (await fetch(`${ctx.baseUrl}/api/sessions/history?q=NoSuchCustomer999`, { headers: { Cookie: cookieA } })).json();
+    assert.equal(missHist.history.length, 0);
+
+    const dateKey = new Date().toISOString().slice(0, 10);
+    const backupDir = path.join(ctx.tmpDir, 'backups', dateKey);
+    assert.equal(fs.existsSync(path.join(backupDir, 'users.json')), true);
+    assert.equal(fs.existsSync(path.join(backupDir, '.session_secret')), false);
+
+    // 4. App config returns appUpdate metadata
+    const cfg = await (await fetch(`${ctx.baseUrl}/api/app-config`)).json();
+    assert.equal(typeof cfg.appUpdate.latestVersionCode, 'number');
+
+    phoneWs.close();
+  });
+
+  it('defends against DDoS floods, ticket spam, prototype pollution, type confusion, CSRF, WebSocket floods, oversized bodies & spoofed images', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+
+    // 1. Security response headers + frame protection
+    const cfgRes = await fetch(`${ctx.baseUrl}/api/app-config`);
+    assert.equal(cfgRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(cfgRes.headers.get('x-frame-options'), 'DENY');
+    assert.equal(cfgRes.headers.get('cache-control'), 'no-store');
+    assert.match(cfgRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+
+    // 2. Prototype pollution & deeply nested JSON DoS rejected with 400
+    const protoRes = await fetch(`${ctx.baseUrl}/api/tickets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"customerName":"Test","phone":"9876543210","__proto__":{"polluted":true}}',
+    });
+    assert.equal(protoRes.status, 400);
+    assert.equal(({}).polluted, undefined);
+
+    let nested = { customerName: 'Deep', phone: '9876543210' };
+    for (let i = 0; i < 12; i++) nested = { wrap: nested };
+    const deepRes = await fetch(`${ctx.baseUrl}/api/tickets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nested),
+    });
+    assert.equal(deepRes.status, 400);
+
+    // 3. NoSQL / JSON Type Confusion on login must return 401 cleanly (no 500)
+    const typeConfRes = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: { $ne: '' }, password: { $ne: '' } }),
+    });
+    assert.equal(typeConfRes.status, 401);
+
+    // 4. Spoofed non-image file pretending to be JPEG in ticket attachment rejected (400)
+    const fakePhotoRes = await fetch(`${ctx.baseUrl}/api/tickets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: 'Bad File',
+        phone: '9876543210',
+        photoBase64: Buffer.from('<script>alert(1)</script>not-an-image').toString('base64'),
+      }),
+    });
+    assert.equal(fakePhotoRes.status, 400);
+
+    // 5. Cross-origin / router-context abuse on POST /api/tickets blocked with 403
+    const routerTicketRes = await fetch(`${ctx.baseUrl}/api/tickets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Referer: `${ctx.baseUrl}/r/123456/` },
+      body: JSON.stringify({ customerName: 'Evil', phone: '9876543210' }),
+    });
+    assert.equal(routerTicketRes.status, 403);
+
+    // 6. Ticket Flood Protection: max 5 per IP per 15 minutes -> 6th hits 429
+    let gotTicket429 = false;
+    for (let i = 0; i < 6; i++) {
+      const r = await fetch(`${ctx.baseUrl}/api/tickets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customerName: `User ${i}`, phone: '9876543210' }),
+      });
+      if (r.status === 429) gotTicket429 = true;
+    }
+    assert.equal(gotTicket429, true);
+
+    // 7. Oversized >64KB JSON login payload rejected with 413 Payload Too Large
+    const hugeRes = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'x'.repeat(80000) }),
+    });
+    assert.equal(hugeRes.status, 413);
+
+    // 8. Oversized panel WebSocket message > 4096 bytes triggers immediate close code 1009
+    const panelWs = new WebSocket(`${ctx.wsBaseUrl}/ws/panel`, {
+      headers: { Cookie: superCookie },
+    });
+    const wsCloseCode = await new Promise((resolve) => {
+      panelWs.on('open', () => panelWs.send('A'.repeat(5000)));
+      panelWs.on('close', (code) => resolve(code));
+    });
+    assert.equal(wsCloseCode, 1009);
+
+    // 9. Layer-7 HTTP flood guard (>240 req/min/IP -> 429 Too Many Requests)
+    const floodCtx = await startTestServer();
+    registerCleanup(floodCtx);
+    let gotHttp429 = false;
+    for (let batch = 0; batch < 13 && !gotHttp429; batch++) {
+      const replies = await Promise.all(
+        Array.from({ length: 20 }, () => fetch(`${floodCtx.baseUrl}/api/health`))
+      );
+      if (replies.some((r) => r.status === 429)) {
+        gotHttp429 = true;
+      }
+    }
+    assert.equal(gotHttp429, true);
   });
 });

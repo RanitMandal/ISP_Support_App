@@ -34,13 +34,7 @@ class WebPortalActivity : AppCompatActivity() {
         private const val EXTRA_URL = "extra_url"
 
         fun isAllowedHttpsUrl(rawUrl: String?): Boolean {
-            if (rawUrl.isNullOrBlank()) return false
-            return try {
-                val uri = Uri.parse(rawUrl.trim())
-                uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
-            } catch (_: Exception) {
-                false
-            }
+            return NetworkUtils.isSafeHttpsUrl(rawUrl)
         }
 
         fun launch(context: Context, title: String, httpsUrl: String) {

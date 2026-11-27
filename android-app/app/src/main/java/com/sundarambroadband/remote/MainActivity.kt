@@ -1,6 +1,8 @@
 package com.sundarambroadband.remote
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -21,9 +23,12 @@ import android.util.Base64
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,10 +43,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -63,6 +71,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnRetryDualNet: MaterialButton
     private lateinit var btnStartRemoteLogin: MaterialButton
 
+    private lateinit var ivHomeLogo: ImageView
     private lateinit var tvServerHint: TextView
     private lateinit var btnLangToggle: TextView
     private lateinit var cardServerConnection: View
@@ -75,6 +84,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var cardNoticeBanner: View
     private lateinit var tvNoticeBannerText: TextView
+    private lateinit var cardAppUpdateBanner: View
+    private lateinit var tvAppUpdateText: TextView
     private lateinit var tvHeroTitle: TextView
     private lateinit var tvHeroDesc: TextView
     private lateinit var tvDiagTitle: TextView
@@ -136,6 +147,10 @@ class MainActivity : AppCompatActivity() {
     private var currentLang: String = AppStrings.LANG_EN
     private var pendingDeepLinkCode: String? = null
     private var appConfigFetchedOnce: Boolean = false
+    private var dotPulseAnimator: ObjectAnimator? = null
+    private var availableUpdateUrl: String = ""
+    private var availableUpdateName: String = ""
+    private var cachedBrandBitmap: Bitmap? = null
 
     private var brandCompanyName: String = "Sundaram Broadband"
     private var brandSupportPhone: String = "+919932978787"
@@ -222,6 +237,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        stopDotPulse()
         heartbeatJob?.cancel()
         heartbeatJob = null
         stopDualNetworkHold()
@@ -234,6 +250,7 @@ class MainActivity : AppCompatActivity() {
         layoutActive = findViewById(R.id.layoutActive)
         layoutFinished = findViewById(R.id.layoutFinished)
 
+        ivHomeLogo = findViewById(R.id.ivHomeLogo)
         tvServerHint = findViewById(R.id.tvServerHint)
         btnLangToggle = findViewById(R.id.btnLangToggle)
         cardServerConnection = findViewById(R.id.cardServerConnection)
@@ -246,6 +263,8 @@ class MainActivity : AppCompatActivity() {
 
         cardNoticeBanner = findViewById(R.id.cardNoticeBanner)
         tvNoticeBannerText = findViewById(R.id.tvNoticeBannerText)
+        cardAppUpdateBanner = findViewById(R.id.cardAppUpdateBanner)
+        tvAppUpdateText = findViewById(R.id.tvAppUpdateText)
         tvHeroTitle = findViewById(R.id.tvHeroTitle)
         tvHeroDesc = findViewById(R.id.tvHeroDesc)
 
@@ -376,6 +395,12 @@ class MainActivity : AppCompatActivity() {
         btnToolMoreServices.setOnClickListener { showMoreServicesDialog() }
         btnToolWhatsapp.setOnClickListener { openWhatsAppDiagnostics() }
         btnToolCall.setOnClickListener { callSupportPhone() }
+        tvSignalBand.setOnClickListener { showLiveSignalMeterDialog() }
+        cardAppUpdateBanner.setOnClickListener {
+            if (WebPortalActivity.isAllowedHttpsUrl(availableUpdateUrl)) {
+                WebPortalActivity.launch(this, "App Update $availableUpdateName", availableUpdateUrl)
+            }
+        }
         btnSendRouterPhoto.setOnClickListener { showPhotoPickerChooser() }
         btnPrivacyHome.setOnClickListener { showPrivacyPolicyDialog() }
 
@@ -1002,7 +1027,13 @@ class MainActivity : AppCompatActivity() {
                                 ) {
                                     return@use
                                 }
-                                return@withContext BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                if (bmp != null) {
+                                    saveCachedBrandLogoBytes(bytes)
+                                    cachedBrandBitmap = bmp
+                                    runOnUiThread { ivHomeLogo.setImageBitmap(bmp) }
+                                }
+                                return@withContext bmp
                             }
                         }
                     }
@@ -1097,6 +1128,17 @@ class MainActivity : AppCompatActivity() {
         brandPlansUrl = prefs.getString("brand_plans", brandPlansUrl) ?: brandPlansUrl
         brandTvOttUrl = prefs.getString("brand_tv", brandTvOttUrl) ?: brandTvOttUrl
         brandNoticeBanner = prefs.getString("brand_notice", "") ?: ""
+
+        val logoFile = File(filesDir, "last_brand_logo.png")
+        if (logoFile.exists() && logoFile.length() in 16..(512 * 1024)) {
+            cachedBrandBitmap = runCatching { BitmapFactory.decodeFile(logoFile.absolutePath) }.getOrNull()
+        }
+    }
+
+    private fun saveCachedBrandLogoBytes(bytes: ByteArray) {
+        runCatching {
+            File(filesDir, "last_brand_logo.png").writeBytes(bytes)
+        }
     }
 
     private fun applyServerBrandingJson(obj: JSONObject) {
@@ -1149,6 +1191,12 @@ class MainActivity : AppCompatActivity() {
             s.headerSubtitleDefault
         }
 
+        if (brandCompanyName != "Sundaram Broadband" && cachedBrandBitmap != null) {
+            ivHomeLogo.setImageBitmap(cachedBrandBitmap)
+        } else {
+            ivHomeLogo.setImageResource(R.drawable.ic_sundaram_icon)
+        }
+
         if (brandNoticeBanner.isNotBlank()) {
             cardNoticeBanner.visibility = View.VISIBLE
             tvNoticeBannerText.text = "${s.noticePrefix}: $brandNoticeBanner"
@@ -1187,6 +1235,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setServerStatusChecking() {
         val s = currentStrings()
+        stopDotPulse()
         cardServerConnection.setBackgroundResource(R.drawable.bg_status_warn)
         viewServerStatusDot.setBackgroundResource(R.drawable.bg_dot_warn)
         tvServerConnTitle.text = s.serverCheckingTitle
@@ -1200,12 +1249,29 @@ class MainActivity : AppCompatActivity() {
         chipCloudReady.setTextColor(ContextCompat.getColor(this, R.color.amber_warn))
     }
 
+    private fun startDotPulse() {
+        if (dotPulseAnimator?.isRunning == true) return
+        dotPulseAnimator = ObjectAnimator.ofFloat(viewServerStatusDot, View.ALPHA, 1.0f, 0.35f).apply {
+            duration = 950L
+            repeatMode = ValueAnimator.REVERSE
+            repeatCount = ValueAnimator.INFINITE
+            start()
+        }
+    }
+
+    private fun stopDotPulse() {
+        dotPulseAnimator?.cancel()
+        dotPulseAnimator = null
+        viewServerStatusDot.alpha = 1.0f
+    }
+
     private fun renderServerConnectionState(reachable: Boolean, latencyMs: Long?, pathLabel: String) {
         val s = currentStrings()
         if (reachable) {
             val msStr = "${latencyMs ?: 1} ms"
             cardServerConnection.setBackgroundResource(R.drawable.bg_status_online)
             viewServerStatusDot.setBackgroundResource(R.drawable.bg_dot_online)
+            startDotPulse()
             tvServerConnTitle.text = s.serverOnlineTitle
             tvServerConnTitle.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
             tvServerConnSub.text = "Ready for support · $msStr · $pathLabel"
@@ -1216,6 +1282,7 @@ class MainActivity : AppCompatActivity() {
             chipCloudReady.text = "✓ Server: $msStr"
             chipCloudReady.setTextColor(ContextCompat.getColor(this, R.color.green_ok))
         } else {
+            stopDotPulse()
             cardServerConnection.setBackgroundResource(R.drawable.bg_status_offline)
             viewServerStatusDot.setBackgroundResource(R.drawable.bg_dot_offline)
             tvServerConnTitle.text = s.serverOfflineTitle
@@ -1253,18 +1320,197 @@ class MainActivity : AppCompatActivity() {
 
     private fun showMoreServicesDialog() {
         val s = currentStrings()
-        val items = arrayOf(s.toolPlans, s.toolTvOtt, s.toolNewConnection)
+        val items = arrayOf(
+            s.toolCallbackTicket,
+            s.toolLiveSignalMeter,
+            s.toolPlans,
+            s.toolTvOtt,
+            s.toolNewConnection
+        )
         AlertDialog.Builder(this)
             .setTitle("${brandCompanyName} Services")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> WebPortalActivity.launch(this, s.toolPlans, brandPlansUrl)
-                    1 -> WebPortalActivity.launch(this, s.toolTvOtt, brandTvOttUrl)
-                    2 -> openWhatsAppNewConnection()
+                    0 -> showRequestCallbackDialog()
+                    1 -> showLiveSignalMeterDialog()
+                    2 -> WebPortalActivity.launch(this, s.toolPlans, brandPlansUrl)
+                    3 -> WebPortalActivity.launch(this, s.toolTvOtt, brandTvOttUrl)
+                    4 -> openWhatsAppNewConnection()
                 }
             }
             .setNegativeButton(s.btnCancelConnect, null)
             .show()
+    }
+
+    private fun showLiveSignalMeterDialog() {
+        val s = currentStrings()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(56, 36, 56, 20)
+        }
+        val tvDbm = TextView(this).apply {
+            text = "Measuring..."
+            textSize = 26f
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.primary_blue))
+        }
+        val tvDetails = TextView(this).apply {
+            text = "Walk around your rooms to see real-time Wi-Fi signal strength."
+            textSize = 13f
+            setPadding(0, 10, 0, 20)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
+        }
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+        }
+        container.addView(tvDbm)
+        container.addView(tvDetails)
+        container.addView(bar)
+
+        var meterJob: Job? = null
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(s.toolLiveSignalMeter)
+            .setView(container)
+            .setPositiveButton(s.troubleshootOk, null)
+            .create()
+
+        dlg.setOnDismissListener { meterJob?.cancel() }
+        dlg.show()
+
+        meterJob = lifecycleScope.launch {
+            while (dlg.isShowing) {
+                val radio = withContext(Dispatchers.IO) {
+                    NetworkUtils.collectWifiRadioMetrics(this@MainActivity)
+                }
+                val rssi = radio.rssiDbm
+                if (rssi != null) {
+                    val pct = (((rssi + 95) * 100) / 55).coerceIn(5, 100)
+                    bar.progress = pct
+                    tvDbm.text = "$rssi dBm (${radio.quality})"
+                    tvDbm.setTextColor(
+                        ContextCompat.getColor(
+                            this@MainActivity,
+                            if (rssi < -76) R.color.amber_warn else R.color.green_ok
+                        )
+                    )
+                    val band = radio.bandLabel.ifBlank { "Wi-Fi" }
+                    val speed = radio.linkSpeedMbps?.let { " · $it Mbps" } ?: ""
+                    val advice = when {
+                        rssi >= -55 -> "Strong signal — ideal for 4K streaming & gaming."
+                        rssi >= -67 -> "Good signal — stable everyday performance."
+                        rssi >= -77 -> "Fair signal — minor walls/distance attenuation."
+                        else -> "Weak spot — move closer to router or use 2.4 GHz."
+                    }
+                    tvDetails.text = "$band$speed\n$advice"
+                } else {
+                    bar.progress = 0
+                    tvDbm.text = "No Wi-Fi"
+                    tvDbm.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.red_stop))
+                    tvDetails.text = "Connect to your home Wi-Fi to measure signal strength."
+                }
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun showRequestCallbackDialog() {
+        val s = currentStrings()
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(52, 24, 52, 10)
+        }
+        val etName = EditText(this).apply { hint = "Your Name" }
+        val etPhone = EditText(this).apply {
+            hint = "Mobile Number (10 digits)"
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+        }
+        val issues = arrayOf(
+            "No Internet / Red LOS",
+            "Slow Speed / Frequent Drop",
+            "Wi-Fi Password / Range",
+            "Billing / Plan Upgrade",
+            "Router Setup / Other"
+        )
+        val spinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, issues)
+        }
+        val etNotes = EditText(this).apply { hint = "Short note (optional)" }
+        layout.addView(etName)
+        layout.addView(etPhone)
+        layout.addView(spinner)
+        layout.addView(etNotes)
+
+        AlertDialog.Builder(this)
+            .setTitle(s.toolCallbackTicket)
+            .setView(layout)
+            .setPositiveButton("Submit Request") { _, _ ->
+                val name = etName.text.toString().trim()
+                val phone = etPhone.text.toString().trim()
+                val issue = spinner.selectedItem?.toString() ?: issues[0]
+                val notes = etNotes.text.toString().trim()
+                submitTicketToServer(name, phone, issue, notes)
+            }
+            .setNegativeButton(s.btnCancelConnect, null)
+            .show()
+    }
+
+    private fun submitTicketToServer(name: String, phone: String, issue: String, notes: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val diag = latestDiagnostics
+            val bodyJson = JSONObject().apply {
+                put("customerName", name)
+                put("phone", phone)
+                put("issue", issue)
+                put("notes", notes)
+                if (diag != null) {
+                    put(
+                        "diagnostics",
+                        JSONObject().apply {
+                            put("wifiName", diag.wifiName)
+                            put("routerIp", diag.routerIp)
+                            if (diag.signalDbm != null) put("signalDbm", diag.signalDbm)
+                            put("bandLabel", diag.bandLabel)
+                            if (diag.packetLossPct != null) put("packetLossPct", diag.packetLossPct)
+                            if (diag.routerLatencyMs != null) put("gatewayLatencyMs", diag.routerLatencyMs)
+                            put("deviceModel", NetworkUtils.deviceDisplayName())
+                        }
+                    )
+                }
+            }
+
+            val baseUrl = EndpointVault.httpsBaseUrl()
+            var feedback = "Could not send request. Check internet or use WhatsApp."
+            for (client in buildServerClients()) {
+                try {
+                    val req = Request.Builder()
+                        .url("$baseUrl/api/tickets")
+                        .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        val text = resp.body?.string() ?: ""
+                        val parsed = runCatching { JSONObject(text) }.getOrNull()
+                        if (resp.isSuccessful && parsed?.optBoolean("ok", false) == true) {
+                            val tid = parsed.optJSONObject("ticket")?.optString("id") ?: ""
+                            feedback = "Request $tid received! Support will call you soon."
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(this@MainActivity, feedback, Toast.LENGTH_LONG).show()
+                            }
+                            return@launch
+                        } else if (parsed != null && parsed.has("error")) {
+                            feedback = parsed.optString("error", feedback)
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(this@MainActivity, feedback, Toast.LENGTH_LONG).show()
+                            }
+                            return@launch
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@MainActivity, feedback, Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun fetchAppConfig() {
@@ -1285,8 +1531,30 @@ class MainActivity : AppCompatActivity() {
                         if (branding != null) {
                             appConfigFetchedOnce = true
                             applyServerBrandingJson(branding)
-                            return@launch
                         }
+                        val upd = json.optJSONObject("appUpdate")
+                        if (upd != null) {
+                            val latestCode = upd.optLong("latestVersionCode", 0L)
+                            val latestName = upd.optString("latestVersionName", "").trim()
+                            val updUrl = upd.optString("updateUrl", "").trim()
+                            val currentCode = runCatching {
+                                val pi = packageManager.getPackageInfo(packageName, 0)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else @Suppress("DEPRECATION") pi.versionCode.toLong()
+                            }.getOrDefault(0L)
+                            if (latestCode > currentCode && WebPortalActivity.isAllowedHttpsUrl(updUrl)) {
+                                availableUpdateUrl = updUrl
+                                availableUpdateName = latestName
+                                runOnUiThread {
+                                    cardAppUpdateBanner.visibility = View.VISIBLE
+                                    tvAppUpdateText.text = if (latestName.isNotBlank()) {
+                                        "${currentStrings().updateAvailableLabel} (v$latestName)"
+                                    } else {
+                                        currentStrings().updateAvailableLabel
+                                    }
+                                }
+                            }
+                        }
+                        if (branding != null) return@launch
                     }
                 } catch (_: Exception) {
                 }

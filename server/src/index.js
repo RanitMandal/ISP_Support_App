@@ -4,8 +4,10 @@ const os = require('os');
 const path = require('path');
 const { WebSocketServer } = require('ws');
 
-const { AuthManager, InsufficientCreditsError } = require('./auth');
+const { AuthManager, InsufficientCreditsError, sanitizeHttpsUrl } = require('./auth');
 const { SessionStore, isPrivateLanIpv4 } = require('./sessionStore');
+const { TicketStore } = require('./ticketStore');
+const { runDailyBackup } = require('./backup');
 const { extractSubdomainSessionId, forwardHttpToPhone } = require('./proxyHandler');
 const { createMockRouterApp } = require('./mockRouter');
 
@@ -41,6 +43,18 @@ function canAccessSession(user, session) {
   return session.createdBy === user.username;
 }
 
+function canAccessTicket(user, ticket) {
+  if (!user || !ticket) return false;
+  if (user.role === 'super_admin') return true;
+  const ticketTenant = String(ticket.ownerAdmin || '').trim().toLowerCase();
+  if (user.role === 'admin') {
+    return ticketTenant === user.username;
+  }
+  // Root Sundaram staff (parentAdmin === '') can manage root unassigned ('') tickets;
+  // reseller staff can manage ONLY their own reseller admin's tickets.
+  return ticketTenant === String(user.parentAdmin || '').trim().toLowerCase();
+}
+
 function resolveSessionOwnerAdmin(actor) {
   if (!actor) return '';
   if (actor.role === 'admin') return actor.username;
@@ -55,13 +69,39 @@ function createAppServer(options = {}) {
   const dataDir = options.dataDir || options.authDataDir || path.join(__dirname, '..', 'data');
   const store = options.store || new SessionStore({ dataDir });
   const auth = options.auth || new AuthManager({ dataDir, defaultCompanyName: ispName });
+  const tickets = options.tickets || new TicketStore({ dataDir });
+  if (options.enableDailyBackup !== false) {
+    runDailyBackup(dataDir);
+  }
 
   const app = express();
   app.set('trust proxy', 1);
 
+  const sanitizeJsonBody = (req, res, next) => {
+    const stack = [{ val: req.body, depth: 0 }];
+    while (stack.length > 0) {
+      const { val, depth } = stack.pop();
+      if (!val || typeof val !== 'object') continue;
+      if (depth > 8) {
+        return res.status(400).json({ error: 'JSON payload nested too deeply' });
+      }
+      for (const k of Object.getOwnPropertyNames(val)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+          return res.status(400).json({ error: 'Forbidden property name in payload' });
+        }
+        if (val[k] && typeof val[k] === 'object') {
+          stack.push({ val: val[k], depth: depth + 1 });
+        }
+      }
+    }
+    return next();
+  };
+
   const rawBodyParser = express.raw({ type: '*/*', limit: '15mb' });
-  const jsonParser = express.json({ limit: '1mb' });
+  const jsonParser = [express.json({ limit: '512kb' }), sanitizeJsonBody];
+  const smallJsonParser = [express.json({ limit: '64kb' }), sanitizeJsonBody];
   const codeAttempts = new Map();
+  const ticketAttempts = new Map();
   const httpBuckets = new Map();
   const MAX_TRACKED_IPS = 10000;
 
@@ -109,6 +149,20 @@ function createAppServer(options = {}) {
     }
   }
 
+  function checkAndRecordTicketLimit(ip, limit = 5, windowMs = 15 * 60 * 1000) {
+    const key = String(ip || 'unknown').slice(0, 64);
+    const now = Date.now();
+    pruneOldMapEntries(ticketAttempts, windowMs);
+    const rec = ticketAttempts.get(key);
+    if (!rec || now - rec.windowStart > windowMs) {
+      ticketAttempts.set(key, { count: 1, windowStart: now });
+      return true;
+    }
+    if (rec.count >= limit) return false;
+    rec.count += 1;
+    return true;
+  }
+
   // Per-IP HTTP flood guard (protects against basic Layer-7 request floods)
   app.use((req, res, next) => {
     const ip = getClientIp(req);
@@ -131,10 +185,14 @@ function createAppServer(options = {}) {
     return next();
   });
 
-  app.use(['/panel', '/api'], (_req, res, next) => {
+  app.use(['/panel', '/api'], (req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+    if (req.originalUrl && req.originalUrl.startsWith('/api')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     next();
   });
 
@@ -244,7 +302,7 @@ function createAppServer(options = {}) {
   app.use('/demo-router', requireStaffPage, createMockRouterApp());
 
   // 4. Authentication, Hierarchy User Management & Token Ledger APIs
-  app.post('/api/auth/login', jsonParser, (req, res) => {
+  app.post('/api/auth/login', smallJsonParser, (req, res) => {
     if (isFromRouterContext(req) || !isSameOriginMutationValid(req)) {
       return res.status(403).json({ error: 'Cross-origin request rejected' });
     }
@@ -289,7 +347,7 @@ function createAppServer(options = {}) {
     return res.json({ authenticated: true, user });
   });
 
-  app.post('/api/auth/password', requireStaffApi, jsonParser, (req, res) => {
+  app.post('/api/auth/password', requireStaffApi, smallJsonParser, (req, res) => {
     try {
       const { currentPassword, newPassword } = req.body || {};
       auth.changePassword(req.staffUser.username, currentPassword, newPassword);
@@ -362,15 +420,21 @@ function createAppServer(options = {}) {
 
   // 5. Protected ISP Panel Session APIs (3-tier isolation + 1 token per code)
   app.get('/api/sessions/history', requireStaffApi, (req, res) => {
-    const visible = store.getHistory(300).filter((h) => canAccessSession(req.staffUser, h));
+    const limit = Math.max(1, Math.min(500, Number(req.query.limit || 300)));
+    const q = String(req.query.q || '').trim().slice(0, 80);
+    const status = String(req.query.status || '').trim().slice(0, 20);
+    const visible = store
+      .getHistory({ limit: 2000, q, status })
+      .filter((h) => canAccessSession(req.staffUser, h))
+      .slice(0, limit);
     res.json({ history: visible });
   });
 
   app.get('/api/sessions/history.csv', requireStaffApi, (req, res) => {
-    const visible = store.getHistory(500).filter((h) => canAccessSession(req.staffUser, h));
+    const visible = store.getHistory({ limit: 500 }).filter((h) => canAccessSession(req.staffUser, h));
     const safeCell = (val) => {
       let s = String(val ?? '').replace(/\r?\n/g, ' ');
-      if (/^[=+\-@]/.test(s)) s = `'${s}`;
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
       return `"${s.replace(/"/g, '""')}"`;
     };
     const header = [
@@ -432,7 +496,7 @@ function createAppServer(options = {}) {
     });
   });
 
-  app.post('/api/sessions', requireStaffApi, jsonParser, (req, res) => {
+  app.post('/api/sessions', requireStaffApi, smallJsonParser, (req, res) => {
     const { customerName, customerId } = req.body || {};
     const actor = auth.getPublicUser(req.staffUser.username);
     if (!actor || !actor.active) {
@@ -509,7 +573,7 @@ function createAppServer(options = {}) {
     return res.send(photo.buffer);
   });
 
-  app.post('/api/sessions/:code/target-router', requireStaffApi, jsonParser, (req, res) => {
+  app.post('/api/sessions/:code/target-router', requireStaffApi, smallJsonParser, (req, res) => {
     const existing = store.getByCode(req.params.code);
     if (!existing || existing.status !== 'connected' || !existing.ws || existing.ws.readyState !== 1) {
       return res.status(404).json({ error: 'Connected session not found' });
@@ -529,9 +593,136 @@ function createAppServer(options = {}) {
     return res.json({ ok: true, routerIp: targetIp });
   });
 
+  app.post('/api/sessions/:code/extend', requireStaffApi, (req, res) => {
+    const existing = store.getByCode(req.params.code);
+    if (!existing || existing.status === 'ended') {
+      return res.status(404).json({ error: 'Active session not found' });
+    }
+    if (!canAccessSession(req.staffUser, existing)) {
+      return res.status(403).json({ error: 'Forbidden: session belongs to another account' });
+    }
+    try {
+      const updated = store.extendSession(req.params.code, 15);
+      return res.json({ ok: true, session: store.toPublicSession(updated) });
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  });
+
+  // Customer Support Callback & Ticket Queue (Rate-limited, Tenant-Isolated)
+  app.post('/api/tickets', jsonParser, (req, res) => {
+    if (isFromRouterContext(req) || !isSameOriginMutationValid(req)) {
+      return res.status(403).json({ error: 'Forbidden request context' });
+    }
+    const ip = getClientIp(req);
+    if (!checkAndRecordTicketLimit(ip)) {
+      return res.status(429).json({ error: 'Too many ticket requests submitted. Please wait 15 minutes or call support.' });
+    }
+    try {
+      const body = req.body || {};
+      const resolvedAdmin = auth.resolveAdminUsername(body.resellerAdmin);
+      const ticket = tickets.createTicket({
+        ...body,
+        ownerAdmin: resolvedAdmin,
+      });
+      return res.status(201).json({ ok: true, ticket });
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/tickets', requireStaffApi, (req, res) => {
+    const visible = tickets.listPublicTickets().filter((t) => canAccessTicket(req.staffUser, t));
+    res.json({ tickets: visible });
+  });
+
+  app.get('/api/tickets/:id/photo', requireStaffApi, (req, res) => {
+    const existing = tickets.getById(req.params.id);
+    if (!existing) return res.status(404).end();
+    if (!canAccessTicket(req.staffUser, existing)) return res.status(403).end();
+    const photo = tickets.getPhoto(req.params.id);
+    if (!photo) return res.status(404).end();
+    res.setHeader('Content-Type', photo.mime);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.send(photo.buffer);
+  });
+
+  app.patch('/api/tickets/:id/status', requireStaffApi, smallJsonParser, (req, res) => {
+    const existing = tickets.getById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Ticket not found' });
+    if (!canAccessTicket(req.staffUser, existing)) {
+      return res.status(403).json({ error: 'Forbidden: ticket belongs to another tenant' });
+    }
+    try {
+      const updated = tickets.updateStatus(req.params.id, (req.body || {}).status);
+      return res.json({ ok: true, ticket: updated });
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.post('/api/tickets/:id/create-code', requireStaffApi, (req, res) => {
+    const existing = tickets.getById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Ticket not found' });
+    if (!canAccessTicket(req.staffUser, existing)) {
+      return res.status(403).json({ error: 'Forbidden: ticket belongs to another tenant' });
+    }
+
+    const actor = auth.getPublicUser(req.staffUser.username);
+    if (!actor || !actor.active) {
+      return res.status(403).json({ error: 'Account inactive or suspended' });
+    }
+    if (actor.role !== 'super_admin' && (actor.credits || 0) < 1) {
+      return res.status(402).json({
+        code: 'INSUFFICIENT_CREDITS',
+        error: 'Insufficient tokens (0 left). Contact your Admin or Super Admin to add tokens.',
+      });
+    }
+
+    const session = store.createSession({
+      customerName: existing.customerName,
+      customerId: existing.phone,
+      createdBy: actor.username,
+      ownerAdmin: resolveSessionOwnerAdmin(actor),
+    });
+
+    try {
+      const { remainingCredits } = auth.consumeCreditForSession(
+        actor.username,
+        `Ticket ${existing.id} -> Code ${session.code}`
+      );
+      const updatedTicket = tickets.assignCode(existing.id, session.code, actor.username);
+      const pub = store.toPublicSession(session);
+      return res.status(201).json({
+        ok: true,
+        ticket: updatedTicket,
+        session: {
+          ...pub,
+          remainingCredits,
+          routerUrl: buildRouterUrl(req, pub, { wildcardDomain, publicProtocol }),
+        },
+      });
+    } catch (err) {
+      store.deleteSession(session.code);
+      if (err instanceof InsufficientCreditsError) {
+        return res.status(402).json({ code: 'INSUFFICIENT_CREDITS', error: err.message });
+      }
+      return res.status(400).json({ error: err.message });
+    }
+  });
+
   // Public Customer App Config, Deep Link Landing Page & Android Asset Links
   app.get('/api/app-config', (_req, res) => {
     const b = auth.getPublicPlatformBranding();
+    let updateUrl = '';
+    try {
+      updateUrl = process.env.APP_UPDATE_URL ? sanitizeHttpsUrl(process.env.APP_UPDATE_URL) : '';
+    } catch {
+      updateUrl = '';
+    }
+    const latestCode = Number(process.env.APP_LATEST_VERSION_CODE || 10);
+    const latestName = String(process.env.APP_LATEST_VERSION_NAME || '1.5.0').slice(0, 24);
     res.json({
       ok: true,
       branding: {
@@ -543,6 +734,11 @@ function createAppServer(options = {}) {
         tvOttUrl: b.tvOttUrl,
         speedtestUrl: b.speedtestUrl,
         noticeBanner: b.noticeBanner,
+      },
+      appUpdate: {
+        latestVersionCode: Number.isFinite(latestCode) ? latestCode : 10,
+        latestVersionName: latestName,
+        updateUrl,
       },
     });
   });
@@ -743,6 +939,17 @@ function createAppServer(options = {}) {
     });
   });
 
+  // 9. Hardened JSON Error Handler (suppress stack traces & internal file paths)
+  app.use((err, _req, res, _next) => {
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Payload too large' });
+    }
+    if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
+      return res.status(400).json({ error: 'Malformed JSON body' });
+    }
+    return res.status(500).json({ error: 'Internal server error' });
+  });
+
   const server = http.createServer(app);
   server.requestTimeout = 30000;
   server.headersTimeout = 15000;
@@ -805,7 +1012,7 @@ function createAppServer(options = {}) {
 
   wss.on('connection', (ws, _req, url) => {
     if (url.pathname === '/ws/panel') {
-      handlePanelWebSocket(ws, store, auth, ws._staffUser, {
+      handlePanelWebSocket(ws, store, auth, tickets, ws._staffUser, {
         ispName,
         wildcardDomain,
         publicProtocol,
@@ -818,7 +1025,7 @@ function createAppServer(options = {}) {
     }
   });
 
-  return { app, server, wss, store, auth };
+  return { app, server, wss, store, auth, tickets };
 }
 
 function buildRouterUrl(req, session, { wildcardDomain, publicProtocol }) {
@@ -830,7 +1037,7 @@ function buildRouterUrl(req, session, { wildcardDomain, publicProtocol }) {
   return `${proto}://${host}/r/${session.code}/`;
 }
 
-function handlePanelWebSocket(ws, store, auth, staffUser, config) {
+function handlePanelWebSocket(ws, store, auth, tickets, staffUser, config) {
   const sendSnapshot = () => {
     if (ws.readyState !== 1) return;
     const freshUser = auth.getPublicUser(staffUser.username);
@@ -842,6 +1049,9 @@ function handlePanelWebSocket(ws, store, auth, staffUser, config) {
     const visibleSessions = store
       .listPublicSessions()
       .filter((s) => canAccessSession(freshUser, s));
+    const visibleTickets = tickets
+      .listPublicTickets()
+      .filter((t) => canAccessTicket(freshUser, t));
 
     ws.send(
       JSON.stringify({
@@ -851,6 +1061,7 @@ function handlePanelWebSocket(ws, store, auth, staffUser, config) {
         lanIps: getLanIpAddresses(),
         user: freshUser,
         sessions: visibleSessions,
+        tickets: visibleTickets,
       })
     );
   };
@@ -858,9 +1069,11 @@ function handlePanelWebSocket(ws, store, auth, staffUser, config) {
   sendSnapshot();
   const unsubStore = store.subscribe(() => sendSnapshot());
   const unsubAuth = auth.subscribe(() => sendSnapshot());
+  const unsubTickets = tickets.subscribe(() => sendSnapshot());
   const cleanup = () => {
     unsubStore();
     unsubAuth();
+    unsubTickets();
   };
   ws.on('close', cleanup);
   ws.on('error', cleanup);

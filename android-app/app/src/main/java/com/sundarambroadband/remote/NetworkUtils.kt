@@ -51,6 +51,18 @@ data class DiagnosticsSnapshot(
 
 object NetworkUtils {
 
+    fun isSafeHttpsUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val trimmed = rawUrl.trim()
+        if (trimmed.length > 512) return false
+        return try {
+            val uri = java.net.URI(trimmed)
+            uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /**
      * Restricts tunnel forwarding strictly to RFC1918 private LAN IPv4 addresses
      * (e.g., 192.168.x.x, 10.x.x.x, 172.16-31.x.x) matching the Wi-Fi gateway.

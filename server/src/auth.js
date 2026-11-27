@@ -387,7 +387,10 @@ class AuthManager {
   }
 
   authenticateDetailed(username, password) {
-    const cleanUser = String(username || '').trim().toLowerCase();
+    if (typeof username !== 'string' || typeof password !== 'string') {
+      return { ok: false, error: 'Invalid username or password' };
+    }
+    const cleanUser = username.trim().toLowerCase();
     const user = this.users.find((u) => u.username === cleanUser);
     if (!user || !verifyPassword(password, user.passwordHash)) {
       return { ok: false, error: 'Invalid username or password' };
@@ -396,6 +399,13 @@ class AuthManager {
       return { ok: false, error: 'Account suspended. Contact your administrator.' };
     }
     return { ok: true, user: this.toPublicUser(user) };
+  }
+
+  resolveAdminUsername(rawAdmin) {
+    if (typeof rawAdmin !== 'string' || !rawAdmin.trim()) return '';
+    const clean = rawAdmin.trim().toLowerCase();
+    const admin = this.users.find((u) => u.role === 'admin' && u.active !== false && u.username === clean);
+    return admin ? admin.username : '';
   }
 
   issueSessionToken(user) {
@@ -855,4 +865,4 @@ class AuthManager {
   }
 }
 
-module.exports = { AuthManager, InsufficientCreditsError, SESSION_COOKIE_NAME };
+module.exports = { AuthManager, InsufficientCreditsError, SESSION_COOKIE_NAME, sanitizeHttpsUrl };
