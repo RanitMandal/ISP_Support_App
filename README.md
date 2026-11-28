@@ -12,9 +12,9 @@ Verified signed production binaries and clean server update package (see [`SHA25
 
 | Package | Version | Size | Direct GitHub Download | SHA-256 |
 | :--- | :--- | :---: | :--- | :--- |
-| **Android App (APK)** | `v1.5.0` (`vc 10`) | `2.41 MB` | [Download APK](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/My-Sundaram-v1.5.0-vc10.apk) | `f0b72326...8098a3f16` |
-| **Google Play Bundle (AAB)** | `v1.5.0` (`vc 10`) | `3.23 MB` | [Download AAB](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/My-Sundaram-v1.5.0-vc10.aab) | `32102b3b...c7b51abf5` |
-| **Relay Server Update (ZIP)** | `v1.5.0` (`srv 1.0.0`) | `412 KB` | [Download ZIP](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/sundaram-relay-server-v1.5.0.zip) | `ec9188da...f4521efe376` |
+| **Android App (APK)** | `v1.5.0` (`vc 10`) | `2.41 MB` | [Download APK](https://github.com/RanitMandal/ISP_Support_App/raw/stable/releases/v1.5.0/My-Sundaram-v1.5.0-vc10.apk) | `f0b72326...8098a3f16` |
+| **Google Play Bundle (AAB)** | `v1.5.0` (`vc 10`) | `3.23 MB` | [Download AAB](https://github.com/RanitMandal/ISP_Support_App/raw/stable/releases/v1.5.0/My-Sundaram-v1.5.0-vc10.aab) | `32102b3b...c7b51abf5` |
+| **Relay Server Update (ZIP)** | `v1.5.0` (`srv 1.0.0`) | `412 KB` | [Download ZIP](https://github.com/RanitMandal/ISP_Support_App/raw/stable/releases/v1.5.0/sundaram-relay-server-v1.5.0.zip) | `ec9188da...f4521efe376` |
 
 > **Checksum Verification:** All 3 files match [`releases/v1.5.0/SHA256SUMS.txt`](./releases/v1.5.0/SHA256SUMS.txt). The server update archive contains `src/`, `public/`, `test/`, `scripts/`, `package.json`, `package-lock.json`, `.env.example`, and `SECURITY_HARDENING.md` with **zero secrets, `data/`, or `node_modules/`**.
 
