@@ -8,7 +8,7 @@ Everything needed for Google Play Store upload is prepared inside [`play-store-a
 
 | Item | Ready File Path | Google Play Spec |
 | :--- | :--- | :--- |
-| **App Bundle (Upload This `.aab`)** | `play-store-assets/app-release.aab` *(also in `android-app/app/build/outputs/bundle/release/app-release.aab`)* | Signed v1.4.0 (`versionCode 8`), Target SDK 36 (Android 16), R8 shrunk, `remote.sundarambroadband.co.in` XOR-hidden |
+| **App Bundle (Upload This `.aab`)** | `play-store-assets/app-release.aab` *(also in `releases/v1.5.0/My-Sundaram-v1.5.0-vc10.aab`)* | Signed v1.5.0 (`versionCode 10`), Target SDK 36 (Android 16), R8 shrunk, `remote.sundarambroadband.co.in` XOR-hidden |
 | **Release Test APK** | `play-store-assets/app-release.apk` | Signed release APK for testing on your Android phone before publishing |
 | **App Icon** | `play-store-assets/app-icon-512.png` | `512 × 512` PNG |
 | **Feature Graphic** | `play-store-assets/feature-graphic-1024x500.png` | `1024 × 500` 24-bit PNG (no alpha transparency) |

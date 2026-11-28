@@ -35,9 +35,18 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 
 ---
 
-## [v1.5.0] — 2026-11-27
+## [v1.5.0] — 2026-11-27 (Stable Production Baseline)
 
-**Git Tag:** `v1.5.0` · **Commit:** `3656412` · **Android:** `v1.5.0` (`versionCode 10`) · **Server:** `v1.0.0`
+**Git Branches:** `main` · `stable` · **Tag:** `v1.5.0` · **Android:** `v1.5.0` (`versionCode 10`) · **Server:** `v1.0.0`
+
+**Stable Downloads:**
+- Android Signed APK: [`My-Sundaram-v1.5.0-vc10.apk`](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/My-Sundaram-v1.5.0-vc10.apk) (`2,523,066` bytes)
+- Google Play Bundle AAB: [`My-Sundaram-v1.5.0-vc10.aab`](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/My-Sundaram-v1.5.0-vc10.aab) (`3,389,726` bytes)
+- Relay Server Update ZIP: [`sundaram-relay-server-v1.5.0.zip`](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/sundaram-relay-server-v1.5.0.zip) (`421,455` bytes)
+- SHA-256 Checksums: [`releases/v1.5.0/SHA256SUMS.txt`](./releases/v1.5.0/SHA256SUMS.txt)
+- Screenshots: [`screenshots/v1.5.0/`](./screenshots/v1.5.0/) (App + Server Web Panel)
+
+> **Experimental Features (`v1.6.0-test`):** Unverified beta work (double-router cross-subnet ONU & Wi-Fi scan/speedtest/mobile fetcher) is isolated on the [`testing`](https://github.com/RanitMandal/ISP_Support_App/tree/testing) branch (`v1.6.0-test`), keeping `main` / `stable` production-ready.
 
 ### Added
 - **Customer Support & Callback Ticket Queue:**

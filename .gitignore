@@ -38,3 +38,10 @@ android-app/keystore.properties
 *.ap_
 *.dex
 *.zip
+
+# Keep curated stable release packages tracked under releases/
+!releases/
+!releases/**
+!releases/**/*.apk
+!releases/**/*.aab
+!releases/**/*.zip

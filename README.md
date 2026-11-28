@@ -2,7 +2,39 @@
 
 A full-stack **Remote Router Support & Customer Self-Care Platform** built for **Sundaram Broadband** and white-label partner ISPs. Technicians generate a one-time 6-digit support code from the web portal and remotely manage customer home Wi-Fi routers / ONUs **even when the customer's broadband WAN link is offline** (by automatically routing tunnel traffic over Mobile Data while keeping Wi-Fi bound to the local LAN router).
 
-**Current Release:** Customer App **v1.5.0** (`versionCode 10`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`)
+**Current Stable Release:** Customer App **v1.5.0** (`versionCode 10`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`) · **Branches:** [`main`](https://github.com/RanitMandal/ISP_Support_App/tree/main) / [`stable`](https://github.com/RanitMandal/ISP_Support_App/tree/stable) (Production) · [`testing`](https://github.com/RanitMandal/ISP_Support_App/tree/testing) (`v1.6.0-test` Beta)
+
+---
+
+## Stable Downloads (v1.5.0 · Android `versionCode 10`)
+
+Verified signed production binaries and clean server update package (see [`SHA256SUMS.txt`](./releases/v1.5.0/SHA256SUMS.txt)):
+
+| Package | Version | Size | Direct GitHub Download | SHA-256 |
+| :--- | :--- | :---: | :--- | :--- |
+| **Android App (APK)** | `v1.5.0` (`vc 10`) | `2.41 MB` | [Download APK](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/My-Sundaram-v1.5.0-vc10.apk) | `f0b72326...8098a3f16` |
+| **Google Play Bundle (AAB)** | `v1.5.0` (`vc 10`) | `3.23 MB` | [Download AAB](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/My-Sundaram-v1.5.0-vc10.aab) | `32102b3b...c7b51abf5` |
+| **Relay Server Update (ZIP)** | `v1.5.0` (`srv 1.0.0`) | `412 KB` | [Download ZIP](https://github.com/RanitMandal/ISP_Support_App/raw/main/releases/v1.5.0/sundaram-relay-server-v1.5.0.zip) | `ec9188da...f4521efe376` |
+
+> **Checksum Verification:** All 3 files match [`releases/v1.5.0/SHA256SUMS.txt`](./releases/v1.5.0/SHA256SUMS.txt). The server update archive contains `src/`, `public/`, `test/`, `scripts/`, `package.json`, `package-lock.json`, `.env.example`, and `SECURITY_HARDENING.md` with **zero secrets, `data/`, or `node_modules/`**.
+
+---
+
+## Screenshots — Stable Release v1.5.0
+
+### Customer Android App (`My Sundaram v1.5.0`, `versionCode 10`)
+| Home & Live Server Status | 6-Digit Code Entry | User Consent Prompt | Active Tunnel & Live Log |
+| :---: | :---: | :---: | :---: |
+| ![Home v1.5.0](./screenshots/v1.5.0/app-home-v1.5.0.png) | ![Code Entry v1.5.0](./screenshots/v1.5.0/app-code-entry-v1.5.0.png) | ![Consent v1.5.0](./screenshots/v1.5.0/app-consent-v1.5.0.png) | ![Active Tunnel v1.5.0](./screenshots/v1.5.0/app-active-tunnel-v1.5.0.png) |
+
+### Technician Web Panel & Relay Server (`v1.5.0`)
+| Staff Login (`/panel/login.html`) | Live Dashboard (`/panel/remote`) |
+| :---: | :---: |
+| ![Server Login v1.5.0](./screenshots/v1.5.0/server-login-v1.5.0.png) | ![Server Dashboard v1.5.0](./screenshots/v1.5.0/server-dashboard-v1.5.0.png) |
+
+| Callback Support Queue (`Requests`) | Session History & CSV Export |
+| :---: | :---: |
+| ![Server Requests v1.5.0](./screenshots/v1.5.0/server-requests-v1.5.0.png) | ![Server History v1.5.0](./screenshots/v1.5.0/server-history-v1.5.0.png) |
 
 ---
 
@@ -86,14 +118,20 @@ ISP/
 ├── README.md
 ├── .gitignore
 ├── PLAY_STORE_CHECKLIST.md
-├── play-store-assets/                 # Brand graphics & store screenshots
+├── releases/v1.5.0/                 # Downloadable signed APK, Play Store AAB, Server ZIP & SHA-256
+├── screenshots/v1.5.0/              # Versioned Android App & Web Panel screenshots (v1.5.0)
+├── play-store-assets/               # Brand graphics & 1080x2400 Play Store screenshots
 ├── server/
 │   ├── package.json                   # Node.js >= 18 / 20 (express, ws)
 │   ├── .env.example                   # Environment config template
+│   ├── SECURITY_HARDENING.md          # Linux UFW / iptables / kernel DDoS hardening guide
+│   ├── scripts/security-check.js      # Automated static & socket hardening self-check
 │   ├── src/
 │   │   ├── index.js                   # Express server, RBAC APIs, WS upgrade & history/CSV
 │   │   ├── auth.js                    # 3-tier accounts, scrypt, tokens ledger & branding
 │   │   ├── sessionStore.js            # In-memory sessions, photos & JSON history store
+│   │   ├── ticketStore.js             # Callback requests & diagnostic ticket persistence
+│   │   ├── backup.js                  # Daily automatic non-secret data backup
 │   │   ├── proxyHandler.js            # Lossless GB2312/latin1 HTTP proxy & URL rewriter
 │   │   ├── activityDetector.js        # Router action labeling for customer activity logs
 │   │   └── mockRouter.js              # Built-in /demo-router for safe local testing
@@ -104,7 +142,7 @@ ISP/
     ├── build.gradle.kts
     ├── settings.gradle.kts
     └── app/
-        ├── build.gradle.kts           # v1.4.0 (versionCode 8), compileSdk/targetSdk 36
+        ├── build.gradle.kts           # v1.5.0 (versionCode 10), compileSdk/targetSdk 36
         ├── proguard-rules.pro
         └── src/
             ├── main/
