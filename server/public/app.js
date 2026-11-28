@@ -2,6 +2,7 @@ const state = {
   user: null,
   sessions: [],
   tickets: [],
+  reports: [],
   lanIps: [],
   wildcardDomain: null,
   ws: null,
@@ -23,6 +24,7 @@ const el = {
   lanInfoText: document.getElementById('lanInfoText'),
   loggedUserBadge: document.getElementById('loggedUserBadge'),
   btnTickets: document.getElementById('btnTickets'),
+  btnReports: document.getElementById('btnReports'),
   btnSoundToggle: document.getElementById('btnSoundToggle'),
   btnSessionHistory: document.getElementById('btnSessionHistory'),
   btnNoticeBanner: document.getElementById('btnNoticeBanner'),
@@ -86,6 +88,8 @@ const el = {
   photoGallery: document.getElementById('photoGallery'),
   ticketsModal: document.getElementById('ticketsModal'),
   ticketsList: document.getElementById('ticketsList'),
+  reportsModal: document.getElementById('reportsModal'),
+  reportsList: document.getElementById('reportsList'),
   historyModal: document.getElementById('historyModal'),
   historySearchInput: document.getElementById('historySearchInput'),
   historyStatusFilter: document.getElementById('historyStatusFilter'),
@@ -259,18 +263,28 @@ function render() {
         ]
           .filter(Boolean)
           .join(' · ');
-        const routerList = Array.from(
-          new Set([meta.routerIp || '192.168.0.1', ...(Array.isArray(meta.secondaryRouters) ? meta.secondaryRouters : [])])
-        );
-        const routerSwitcher =
-          routerList.length > 1
-            ? `<select class="router-switch-select" onchange="switchTargetRouter('${s.code}', this.value)" title="Switch active LAN router">${routerList
-                .map(
-                  (ip) =>
-                    `<option value="${escapeHtml(ip)}" ${ip === meta.routerIp ? 'selected' : ''}>Target: ${escapeHtml(ip)}</option>`
-                )
-                .join('')}</select>`
-            : '';
+        const activeScheme = meta.routerScheme === 'https' ? 'https' : 'http';
+        const activePort = Number(meta.routerPort || (activeScheme === 'https' ? 443 : 80));
+        const activeIp = meta.routerIp || '192.168.0.1';
+        const activeTarget = `${activeScheme === 'https' ? 'https://' : ''}${activeIp}${
+          (activeScheme === 'https' && activePort !== 443) || (activeScheme !== 'https' && activePort !== 80)
+            ? `:${activePort}`
+            : ''
+        }`;
+        const discoveredList = Array.isArray(meta.secondaryRouters) ? meta.secondaryRouters : [];
+        const routerList = Array.from(new Set([activeTarget, ...discoveredList]));
+        const routerSwitcher = `
+          <select class="router-switch-select" onchange="switchTargetRouter('${s.code}', this.value)" title="Switch active LAN router / ONU">${routerList
+            .map(
+              (ip) =>
+                `<option value="${escapeHtml(ip)}" ${ip === activeTarget ? 'selected' : ''}>Target: ${escapeHtml(ip)}</option>`
+            )
+            .join('')}</select>
+          <span class="router-custom-box">
+            <input id="customTarget-${s.code}" class="router-custom-input" type="text" placeholder="192.168.1.1[:port]" title="Enter custom LAN router/ONU IP (Case 1 / Case 2)" />
+            <button type="button" class="btn btn-ghost btn-sm" onclick="switchCustomRouter('${s.code}')">Switch</button>
+          </span>
+        `;
         const vendorPill = meta.routerBrand
           ? `<span class="vendor-pill">${escapeHtml(meta.routerBrand)}</span>`
           : '';
@@ -290,7 +304,7 @@ function render() {
               <div>
                 <div class="customer-title">${customerLabel} ${vendorPill} ${signalPill}</div>
                 <div class="customer-meta">
-                  Connected · router <strong>${escapeHtml(meta.routerIp || '192.168.0.1')}</strong>
+                  Connected · router <strong>${escapeHtml(activeTarget)}</strong>
                   · ${escapeHtml(meta.wifiName || 'Wi-Fi')}
                   · ${escapeHtml(meta.internetPath || 'Wi-Fi')}
                   · ${escapeHtml(meta.deviceModel || 'Android')}
@@ -393,6 +407,85 @@ function updateTicketBadge() {
   el.btnTickets.textContent = `Requests (${openCount})`;
 }
 
+function updateReportsBadge() {
+  const count = (state.reports || []).length;
+  el.btnReports.textContent = `Field Scans (${count})`;
+}
+
+function renderReportsList() {
+  const list = state.reports || [];
+  if (!list.length) {
+    el.reportsList.innerHTML = '<div class="empty-state">No customer Wi-Fi scans or speedtest reports received yet.</div>';
+    return;
+  }
+  el.reportsList.innerHTML = list
+    .map((r) => {
+      const w = r.wifi || {};
+      const m = r.mobile || {};
+      const aps = Array.isArray(r.nearbyWifi) ? r.nearbyWifi : [];
+      const dt = new Date(r.createdAt).toLocaleString();
+      const codeInfo = r.assignedCode
+        ? `<span class="code-chip">${formatCode(r.assignedCode)}</span>`
+        : `<button class="btn btn-primary btn-sm" onclick="createCodeFromReport('${escapeHtml(r.id)}')">Issue Code</button>`;
+
+      const wifiMetrics = [
+        `<strong>Wi-Fi:</strong> ${escapeHtml(w.ssid || 'Not connected')}${w.band ? ` (${escapeHtml(w.band)})` : ''}`,
+        w.gatewayIp ? `Gateway: <code>${escapeHtml(w.gatewayIp)}</code>` : '',
+        w.rssiDbm !== null && w.rssiDbm !== undefined ? `Signal: ${w.rssiDbm} dBm ${w.quality ? `(${escapeHtml(w.quality)})` : ''}` : '',
+        w.linkSpeedMbps ? `Link: ${w.linkSpeedMbps} Mbps` : '',
+        w.downloadMbps !== null && w.downloadMbps !== undefined ? `Down: <strong>${w.downloadMbps} Mbps</strong>` : '',
+        w.uploadMbps !== null && w.uploadMbps !== undefined ? `Up: <strong>${w.uploadMbps} Mbps</strong>` : '',
+        w.serverPingMs !== null && w.serverPingMs !== undefined ? `Ping: ${w.serverPingMs} ms` : '',
+        w.packetLossPct !== null && w.packetLossPct !== undefined ? `GW Loss: ${w.packetLossPct}%` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      const mobileMetrics = [
+        `<strong>Mobile (${escapeHtml(m.networkType || 'Unknown')}):</strong>`,
+        m.signalDbm !== null && m.signalDbm !== undefined ? `${m.signalDbm} dBm` : '',
+        m.signalLevel !== null && m.signalLevel !== undefined ? `Bars: ${m.signalLevel}/4` : '',
+        m.downloadMbps !== null && m.downloadMbps !== undefined ? `Down: <strong>${m.downloadMbps} Mbps</strong>` : '',
+        m.uploadMbps !== null && m.uploadMbps !== undefined ? `Up: <strong>${m.uploadMbps} Mbps</strong>` : '',
+        m.serverPingMs !== null && m.serverPingMs !== undefined ? `Ping: ${m.serverPingMs} ms` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+
+      const apChips = aps.length
+        ? `<div class="ap-chip-row">${aps
+            .map(
+              (ap) =>
+                `<span class="ap-chip">${escapeHtml(ap.ssid)}${ap.channel ? ` · Ch ${ap.channel}` : ''}${
+                  ap.band ? ` (${escapeHtml(ap.band)})` : ''
+                }${ap.rssiDbm !== null && ap.rssiDbm !== undefined ? ` · ${ap.rssiDbm} dBm` : ''}</span>`
+            )
+            .join('')}</div>`
+        : '<div class="history-meta">No nearby Wi-Fi networks reported (location/scan permission not granted on phone).</div>';
+
+      return `
+        <div class="report-card">
+          <div class="report-head">
+            <div>
+              <strong>${escapeHtml(r.customerName)}</strong>
+              ${r.phone ? `<span class="badge-muted">${escapeHtml(r.phone)}</span>` : ''}
+              <span class="badge-muted">${escapeHtml(r.deviceModel || 'Android')}</span>
+              <span class="history-meta">${escapeHtml(dt)} · ${escapeHtml(r.id)}</span>
+            </div>
+            <div class="ticket-actions">${codeInfo}</div>
+          </div>
+          ${r.notes ? `<div class="history-meta">${escapeHtml(r.notes)}</div>` : ''}
+          <div class="report-metrics">
+            <div class="report-metric-box">${wifiMetrics}</div>
+            <div class="report-metric-box">${mobileMetrics}</div>
+          </div>
+          ${apChips}
+        </div>
+      `;
+    })
+    .join('');
+}
+
 function renderTicketsList() {
   const list = state.tickets || [];
   if (!list.length) {
@@ -473,12 +566,17 @@ function connectPanelSocket() {
         state.firstSnapshotLoaded = true;
         state.sessions = nextSessions;
         state.tickets = data.tickets || [];
+        state.reports = data.reports || [];
         state.lanIps = data.lanIps || [];
         state.wildcardDomain = data.wildcardDomain || null;
         if (data.user) state.user = data.user;
         updateTicketBadge();
+        updateReportsBadge();
         if (!el.ticketsModal.classList.contains('hidden')) {
           renderTicketsList();
+        }
+        if (!el.reportsModal.classList.contains('hidden')) {
+          renderReportsList();
         }
         render();
       }
@@ -538,6 +636,20 @@ window.createCodeFromTicket = async (id) => {
   state.tickets = fresh.tickets || [];
   updateTicketBadge();
   renderTicketsList();
+};
+
+window.createCodeFromReport = async (id) => {
+  const res = await apiFetch(`/api/diagnostics-reports/${encodeURIComponent(id)}/create-code`, { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) {
+    showToast(data.error || 'Could not issue code');
+    return;
+  }
+  showToast(`Issued code ${formatCode(data.session.code)} for ${id}`);
+  const fresh = await (await apiFetch('/api/diagnostics-reports')).json();
+  state.reports = fresh.reports || [];
+  updateReportsBadge();
+  renderReportsList();
 };
 
 window.setTicketStatus = async (id, status) => {
@@ -628,18 +740,33 @@ window.shareWhatsAppCode = (code) => {
   window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
 };
 
-window.switchTargetRouter = async (code, routerIp) => {
+window.switchTargetRouter = async (code, rawTarget) => {
+  const target = String(rawTarget || '').trim();
+  if (!target) {
+    showToast('Enter a valid private router IP (e.g. 192.168.1.1)');
+    return;
+  }
+  const payload = { target };
+  if (/:(443|8443)\b/.test(target) && !/^https?:\/\//i.test(target)) {
+    payload.routerScheme = 'https';
+  }
   const res = await apiFetch(`/api/sessions/${code}/target-router`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ routerIp }),
+    body: JSON.stringify(payload),
   });
   const data = await res.json();
   if (!res.ok) {
     showToast(data.error || 'Could not switch router');
     return;
   }
-  showToast(`Switched ${formatCode(code)} to ${routerIp}`);
+  showToast(`Switched ${formatCode(code)} to ${target}`);
+};
+
+window.switchCustomRouter = (code) => {
+  const input = document.getElementById(`customTarget-${code}`);
+  if (!input) return;
+  window.switchTargetRouter(code, input.value);
 };
 
 window.openPhotoModal = (code) => {
@@ -991,6 +1118,20 @@ el.btnTickets.onclick = async () => {
   }
 };
 document.getElementById('btnCloseTicketsModal').onclick = () => el.ticketsModal.classList.add('hidden');
+
+el.btnReports.onclick = async () => {
+  el.reportsModal.classList.remove('hidden');
+  renderReportsList();
+  try {
+    const fresh = await (await apiFetch('/api/diagnostics-reports')).json();
+    state.reports = fresh.reports || [];
+    updateReportsBadge();
+    renderReportsList();
+  } catch {
+    // Ignore transient reload error
+  }
+};
+document.getElementById('btnCloseReportsModal').onclick = () => el.reportsModal.classList.add('hidden');
 
 el.historySearchInput.oninput = () => loadSessionHistory();
 el.historyStatusFilter.onchange = () => loadSessionHistory();

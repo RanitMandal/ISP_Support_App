@@ -25,6 +25,7 @@
         <div id="creditBadge" class="credit-pill">Tokens: --</div>
         <button id="btnOpenNewModal" class="btn btn-primary">+ Generate 6-digit code</button>
         <button id="btnTickets" class="btn btn-ghost">Requests (0)</button>
+        <button id="btnReports" class="btn btn-ghost">Field Scans (0)</button>
         <button id="btnSessionHistory" class="btn btn-ghost">History</button>
         <button id="btnSoundToggle" class="btn btn-ghost" title="Toggle audio chime when customer connects">Sound: On</button>
         <button id="btnNoticeBanner" class="btn btn-ghost hidden">Notice</button>
@@ -319,6 +320,17 @@
         <button id="btnCloseTicketsModal" class="icon-btn" aria-label="Close">&times;</button>
       </div>
       <div id="ticketsList" class="log-list"></div>
+    </div>
+  </div>
+
+  <!-- Customer Wi-Fi Scan, Speedtest & Mobile Signal Reports Modal -->
+  <div id="reportsModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-xl">
+      <div class="modal-head">
+        <h3>Customer Wi-Fi Scans &amp; Speed Reports</h3>
+        <button id="btnCloseReportsModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="reportsList" class="log-list"></div>
     </div>
   </div>
 

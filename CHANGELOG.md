@@ -11,6 +11,7 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 
 | Version | Android `versionCode` | Commit | Key Highlights |
 | :--- | :---: | :---: | :--- |
+| **[v1.6.0](#v160--2026-11-28)** | `11` | `v1.6.0` | Double Router & Cross-Subnet ONU Support (Custom `IP[:Port]` / `https://` + Live Wi-Fi Switch Rebind), Mobile Wi-Fi Scan + Built-In Speedtest + Mobile Signal Fetcher (`Field Scans`), Connected By Tech Display Name, DDoS/Security Self-Check & Hardening |
 | **[v1.5.0](#v150--2026-11-27)** | `10` | `3656412` | Customer Callback Tickets, Router Brand Auto-Detect, `+15m` Session Extend, Connect Sound Alert, Live Signal Meter, Pulsing Dot, History Search, Daily Non-Secret Backup, DDoS/Security Test Suite |
 | **[v1.4.1](#v141--2026-11-27)** | `9` | `26b7c1e` | AnyDesk / UltraViewer Live Server Connection Bar + 14s Heartbeat, Dark-Slate Hero Card & 2x2 Vector Icon Tiles UI Overhaul, Removed Cluttered 8-Button Home Grid |
 | **[v1.4.0](#v140--2026-11-27)** | `8` | `5d799de` | Multi-Tenant 3-Tier Server & Panel, Extended White-Label Branding & Notice Banner, Self-Care/Speedtest In-App Portal, ONU Photo Upload, Multi-Router Auto-Discovery, 3-Language UI (`EN`/`বাং`/`हिं`), Deep Links (`/open/:code`), Persistent History & CSV Export |
@@ -20,18 +21,51 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 ## [Unreleased]
 
 ### Added
-- **Automated Static & Runtime Security Self-Check (`npm run security-check`):** Added [`server/scripts/security-check.js`](./server/scripts/security-check.js) verifying absence of `child_process`/`eval`/`Function`/SQL drivers and verifying HTTP socket timeout / header count caps.
-- **VPS L3/L4 Firewall & Kernel DDoS Hardening Guide:** Added [`server/SECURITY_HARDENING.md`](./server/SECURITY_HARDENING.md) covering ICMP, UDP, TCP SYN (`tcp_syncookies`), Slowloris, and Cloudflare Origin protection.
-- **Expanded Defensive Security Regression Suite:** Added test cases verifying proxy encoded/raw path traversal (`400`), CRLF header stripping, URL credential/userinfo phishing rejection (`400` server + `NetworkUtils.isSafeHttpsUrl` Android unit test), bounded HTTP timeouts, malformed JSON zero-stack-leak handling (`400`), metacharacter search query resilience, and invalid WebSocket upgrade cleanup.
+- *(Track upcoming additions here.)*
 
 ### Changed
-- Tightened `isSafeProxyTargetPath()` in [`server/src/proxyHandler.js`](./server/src/proxyHandler.js) and `sanitizeHttpsUrl()` / `NetworkUtils.isSafeHttpsUrl()` in [`server/src/auth.js`](./server/src/auth.js) and [`NetworkUtils.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/NetworkUtils.kt) to block URL `user@host` credential spoofing and directory traversal at the proxy boundary.
+- *(Track upcoming behavior changes here.)*
 
 ### Upgraded
 - *(Track upcoming SDK/dependency upgrades here.)*
 
 ### Removed
 - *(Track deprecated components here.)*
+
+---
+
+## [v1.6.0] — 2026-11-28
+
+**Git Tag:** `v1.6.0` · **Android:** `v1.6.0` (`versionCode 11`) · **Server:** `v1.0.0`
+
+### Added
+- **Double Router & Cross-Subnet ONU Support (Case 1 & Case 2):**
+  - Expanded `NetworkUtils.discoverSecondaryRouters()` in [`NetworkUtils.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/NetworkUtils.kt) to probe same-`/24` octets (`1, 2, 10, 50, 100, 254`) and common cross-subnet ONU gateways (`192.168.1.1`, `192.168.0.1`, `192.168.100.1`, `192.168.10.1`, `192.168.2.1`, `10.0.0.1`) across ports `80`, `443`, and `8080`.
+  - Added live mid-session Wi-Fi switch monitoring (`registerWifiSwitchMonitor()` -> `meta_update`) and LAN-scoped HTTPS/custom port forwarding (`buildWifiClientForTarget()`, `lockedRouterPort`, `lockedRouterScheme`) in [`TunnelService.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/TunnelService.kt).
+  - Updated `POST /api/sessions/:code/target-router`, [`server/src/sessionStore.js`](./server/src/sessionStore.js), and Connected cards in [`server/public/app.js`](./server/public/app.js) with both auto-discovered dropdown and custom `IP[:Port]` / `https://IP[:Port]` target input (`switchCustomRouter()`).
+- **Wi-Fi Scan, Built-In Speedtest Probe & Mobile Signal/Speed ISP Fetcher:**
+  - Added `scanNearbyWifi()`, `frequencyToChannel()`, `classifyBandFromFreq()`, `normalizeNearbyScanEntries()`, `collectMobileRadioInfo()`, and `runSpeedProbe()` in [`NetworkUtils.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/NetworkUtils.kt) (zero new Android manifest permissions; no neighbor BSSID MACs captured; zero `READ_PHONE_STATE`).
+  - Added in-app **"Wi-Fi Scan & Speed Fetcher"** (`showFieldFetcherDialog()` in [`MainActivity.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/MainActivity.kt)) reporting Wi-Fi speedtest (`Down/Up Mbps`, ping), Mobile Data signal (`dBm`, level, network type, speedtest), and nearby Wi-Fi channels to `POST /api/diagnostics-report`.
+  - Added rate-limited relay speedtest endpoint (`GET`/`POST /api/speedtest-probe`, `<= 2 MB`, `25 req / 5 min / IP`) and persistent report store [`server/src/reportStore.js`](./server/src/reportStore.js) (`data/diagnostics_reports.json`, synced to daily [`server/src/backup.js`](./server/src/backup.js)) plus **Field Scans (`N`)** panel modal (`#btnReports`, `#reportsModal`) with tenant-isolated 1-click `Issue Code`.
+- **Technician Display Name on Customer App (`Connected by "<Admin Portal Display Name>"`):**
+  - Updated `GET /api/tunnel/validate/:code` in [`server/src/index.js`](./server/src/index.js) to return `techDisplayName`, rendered on the Consent bottom sheet (`#tvConsentTechName`) and active session card (`#tvActiveConnectedBy`) across `EN` / `বাং` / `हिं` in [`AppStrings.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/AppStrings.kt).
+- **Automated Static & Runtime Security Self-Check & VPS Hardening Guide:**
+  - Added [`server/scripts/security-check.js`](./server/scripts/security-check.js) (`npm run security-check`) and [`server/SECURITY_HARDENING.md`](./server/SECURITY_HARDENING.md), plus expanded proxy path traversal, CRLF stripping, URL userinfo phishing, socket timeout, JSON zero-stack-leak, and invalid WebSocket upgrade tests.
+
+### Changed
+- Shared public form submission in [`MainActivity.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/MainActivity.kt) via `postPublicJson()`.
+- Updated `APP_LATEST_VERSION_CODE` (`11`) and `APP_LATEST_VERSION_NAME` (`'1.6.0'`) defaults in [`server/src/index.js`](./server/src/index.js).
+- Tightened `isSafeProxyTargetPath()` in [`server/src/proxyHandler.js`](./server/src/proxyHandler.js) and `sanitizeHttpsUrl()` / `NetworkUtils.isSafeHttpsUrl()` to block URL `user@host` credential spoofing and path traversal.
+
+### Upgraded
+- Bumped Android app to **`v1.6.0` (`versionCode 11`)** in [`android-app/app/build.gradle.kts`](./android-app/app/build.gradle.kts).
+
+### Security
+- Custom self-signed TLS trust for LAN HTTPS routers (`https://192.168.x.x`) in `TunnelService.buildWifiClientForTarget()` is strictly restricted to the Wi-Fi socket factory, explicit `expectedHost` hostname match, and `NetworkUtils.isPrivateLanIp()` verification; relay server communication via `EndpointVault` continues enforcing system certificate validation and DoH isolation.
+
+### Verified
+- `server`: `npm test` (`16/16` passing integration & security tests) + `npm run security-check` (`SECURITY_CHECK_OK`).
+- `android-app`: `:app:testDebugUnitTest` (`7/7` passing unit tests in `SecurityAndNetworkTest`), `:app:lintVitalRelease`, `:app:minifyReleaseWithR8`, signed `:app:bundleRelease`, and signed `:app:assembleRelease`.
 
 ---
 

@@ -77,7 +77,11 @@ object AppStrings {
         val photoOptionGallery: String,
         val photoSentToast: String,
         val photoFailedToast: String,
-        val noRouterPhotoHint: String
+        val noRouterPhotoHint: String,
+        val connectedByPrefix: String,
+        val requestedByPrefix: String,
+        val toolDiagnosticsFetcher: String,
+        val sendReportToIsp: String
     )
 
     private val EN = Bundle(
@@ -147,7 +151,11 @@ object AppStrings {
         photoOptionGallery = "Choose Existing Photo",
         photoSentToast = "Router photo sent to technician!",
         photoFailedToast = "Could not send photo. Check size or connection.",
-        noRouterPhotoHint = "Helpful if technician asks about red LOS / blinking PON light."
+        noRouterPhotoHint = "Helpful if technician asks about red LOS / blinking PON light.",
+        connectedByPrefix = "Connected by",
+        requestedByPrefix = "Requested by:",
+        toolDiagnosticsFetcher = "Wi-Fi Scan & Speed Fetcher",
+        sendReportToIsp = "Send Report to ISP"
     )
 
     private val BN = Bundle(
@@ -217,7 +225,11 @@ object AppStrings {
         photoOptionGallery = "গ্যালারি থেকে ছবি বাছুন",
         photoSentToast = "রাউটারের ছবি টেকনিশিয়ানের কাছে পাঠানো হয়েছে!",
         photoFailedToast = "ছবি পাঠানো যায়নি। আবার চেষ্টা করুন।",
-        noRouterPhotoHint = "রাউটারে লাল LOS বা ব্লিঙ্কিং লাইট থাকলে ছবি পাঠানো সাহায্য করে।"
+        noRouterPhotoHint = "রাউটারে লাল LOS বা ব্লিঙ্কিং লাইট থাকলে ছবি পাঠানো সাহায্য করে।",
+        connectedByPrefix = "সংযুক্ত করেছেন:",
+        requestedByPrefix = "কোড দিয়েছেন:",
+        toolDiagnosticsFetcher = "Wi-Fi স্ক্যান ও স্পিড টেস্ট",
+        sendReportToIsp = "ISP-কে রিপোর্ট পাঠান"
     )
 
     private val HI = Bundle(
@@ -287,7 +299,11 @@ object AppStrings {
         photoOptionGallery = "गैलरी से फ़ोटो चुनें",
         photoSentToast = "राउटर की फ़ोटो टेक्नीशियन को भेज दी गई!",
         photoFailedToast = "फ़ोटो भेजी नहीं जा सकी। फिर से प्रयास करें।",
-        noRouterPhotoHint = "लाल LOS या ब्लिंकिंग लाइट की समस्या होने पर फ़ोटो बहुत मदद करती है।"
+        noRouterPhotoHint = "लाल LOS या ब्लिंकिंग लाइट की समस्या होने पर फ़ोटो बहुत मदद करती है।",
+        connectedByPrefix = "कनेक्ट किया:",
+        requestedByPrefix = "कोड भेजा:",
+        toolDiagnosticsFetcher = "Wi-Fi स्कैन व स्पीड टेस्ट",
+        sendReportToIsp = "ISP को रिपोर्ट भेजें"
     )
 
     fun normalizeLang(raw: String?): String {

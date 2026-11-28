@@ -7,20 +7,51 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
+import android.telephony.CellSignalStrengthCdma
+import android.telephony.CellSignalStrengthGsm
+import android.telephony.CellSignalStrengthLte
+import android.telephony.CellSignalStrengthNr
+import android.telephony.CellSignalStrengthTdscdma
+import android.telephony.CellSignalStrengthWcdma
+import android.telephony.TelephonyManager
 import android.text.format.Formatter
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 data class WifiRadioMetrics(
     val rssiDbm: Int?,
     val quality: String,
     val bandLabel: String,
     val linkSpeedMbps: Int?
+)
+
+data class NearbyWifiAp(
+    val ssid: String,
+    val band: String,
+    val channel: Int?,
+    val rssiDbm: Int,
+    val frequencyMhz: Int
+)
+
+data class MobileRadioInfo(
+    val networkType: String,
+    val signalDbm: Int?,
+    val signalLevel: Int?,
+    val downstreamKbps: Int?
+)
+
+data class SpeedProbeResult(
+    val pingMs: Long?,
+    val downloadMbps: Double?,
+    val uploadMbps: Double?
 )
 
 data class DiagnosticsSnapshot(
@@ -234,6 +265,25 @@ object NetworkUtils {
         }
     }
 
+    fun classifyBandFromFreq(freqMhz: Int): String {
+        return when {
+            freqMhz in 2400..2500 -> "2.4 GHz"
+            freqMhz in 4900..5900 -> "5 GHz"
+            freqMhz in 5925..7125 -> "6 GHz"
+            else -> ""
+        }
+    }
+
+    fun frequencyToChannel(freqMhz: Int): Int? {
+        return when {
+            freqMhz == 2484 -> 14
+            freqMhz in 2412..2472 -> ((freqMhz - 2407) / 5).takeIf { it in 1..13 }
+            freqMhz in 5160..5885 -> ((freqMhz - 5000) / 5).takeIf { it in 32..177 }
+            freqMhz in 5955..7115 -> ((freqMhz - 5950) / 5).takeIf { it in 1..233 }
+            else -> null
+        }
+    }
+
     fun collectWifiRadioMetrics(context: Context): WifiRadioMetrics {
         return try {
             @Suppress("DEPRECATION")
@@ -244,12 +294,7 @@ object NetworkUtils {
             val rssi = if (rawRssi in -119..-15) rawRssi else null
             val quality = if (rssi != null) classifySignalDbm(rssi) else ""
             val freq = info?.frequency ?: 0
-            val band = when {
-                freq in 2400..2500 -> "2.4 GHz"
-                freq in 4900..5900 -> "5 GHz"
-                freq in 5925..7125 -> "6 GHz"
-                else -> ""
-            }
+            val band = classifyBandFromFreq(freq)
             val rawSpeed = info?.linkSpeed ?: -1
             val linkSpeedMbps = if (rawSpeed > 0) rawSpeed else null
             WifiRadioMetrics(
@@ -324,44 +369,55 @@ object NetworkUtils {
         if (parts.size != 4) return emptyList()
         val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
         val ownOctet = parts[3].toIntOrNull() ?: return emptyList()
-        val candidateOctets = listOf(1, 2, 10, 100, 254).filter { it != ownOctet }
-        if (candidateOctets.isEmpty()) return emptyList()
+
+        val sameSubnetCandidates = listOf(1, 2, 10, 50, 100, 254)
+            .filter { it != ownOctet }
+            .map { "$prefix.$it" }
+        val crossSubnetOnuCandidates = listOf(
+            "192.168.1.1",
+            "192.168.0.1",
+            "192.168.100.1",
+            "192.168.10.1",
+            "192.168.2.1",
+            "10.0.0.1"
+        )
+        val candidates = (sameSubnetCandidates + crossSubnetOnuCandidates)
+            .distinct()
+            .filter { it != gatewayIp && isPrivateLanIp(it) }
+        if (candidates.isEmpty()) return emptyList()
 
         val found = Collections.synchronizedList(mutableListOf<String>())
-        val pool = Executors.newFixedThreadPool(candidateOctets.size.coerceAtMost(4))
+        val pool = Executors.newFixedThreadPool(candidates.size.coerceAtMost(6))
         try {
-            val futures = candidateOctets.map { oct ->
+            val futures = candidates.map { candidateIp ->
                 pool.submit {
-                    val candidateIp = "$prefix.$oct"
-                    if (isPrivateLanIp(candidateIp)) {
-                        for (port in listOf(80, 443)) {
-                            var reachable = false
-                            try {
-                                val sock = wifiNetwork.socketFactory.createSocket()
-                                sock.use {
-                                    it.connect(InetSocketAddress(candidateIp, port), 350)
-                                }
-                                reachable = true
-                            } catch (_: Exception) {
+                    for (port in listOf(80, 443, 8080)) {
+                        var reachable = false
+                        try {
+                            val sock = wifiNetwork.socketFactory.createSocket()
+                            sock.use {
+                                it.connect(InetSocketAddress(candidateIp, port), 280)
                             }
-                            if (reachable) {
-                                found.add(candidateIp)
-                                break
-                            }
+                            reachable = true
+                        } catch (_: Exception) {
+                        }
+                        if (reachable) {
+                            found.add(if (port == 80) candidateIp else "$candidateIp:$port")
+                            break
                         }
                     }
                 }
             }
             for (f in futures) {
                 try {
-                    f.get(900L, TimeUnit.MILLISECONDS)
+                    f.get(950L, TimeUnit.MILLISECONDS)
                 } catch (_: Exception) {
                 }
             }
         } finally {
             pool.shutdownNow()
         }
-        return found.distinct().take(4)
+        return found.distinct().take(8)
     }
 
     fun buildTroubleshootReport(snap: DiagnosticsSnapshot): String {
@@ -526,6 +582,167 @@ object NetworkUtils {
             packetLossPct = lossPct,
             secondaryRouters = secondaryRouters
         )
+    }
+
+    fun normalizeNearbyScanEntries(entries: List<NearbyWifiAp>, maxEntries: Int = 20): List<NearbyWifiAp> {
+        val byKey = LinkedHashMap<String, NearbyWifiAp>()
+        for (item in entries) {
+            val cleanSsid = item.ssid.trim().ifEmpty { "(Hidden SSID)" }.take(48)
+            val normalized = item.copy(
+                ssid = cleanSsid,
+                rssiDbm = item.rssiDbm.coerceIn(-127, 0)
+            )
+            val key = "${cleanSsid.lowercase(Locale.US)}|${normalized.band}"
+            val prev = byKey[key]
+            if (prev == null || normalized.rssiDbm > prev.rssiDbm) {
+                byKey[key] = normalized
+            }
+        }
+        return byKey.values
+            .sortedByDescending { it.rssiDbm }
+            .take(maxEntries.coerceIn(1, 25))
+    }
+
+    fun scanNearbyWifi(context: Context): List<NearbyWifiAp> {
+        return try {
+            @Suppress("DEPRECATION")
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val results = wifiMgr.scanResults ?: return emptyList()
+            val mapped = results.mapNotNull { sr ->
+                val freq = sr.frequency
+                if (freq !in 2400..7200) return@mapNotNull null
+                @Suppress("DEPRECATION")
+                val rawSsid = sr.SSID ?: ""
+                NearbyWifiAp(
+                    ssid = rawSsid.trim().ifEmpty { "(Hidden SSID)" },
+                    band = classifyBandFromFreq(freq),
+                    channel = frequencyToChannel(freq),
+                    rssiDbm = sr.level,
+                    frequencyMhz = freq
+                )
+            }
+            normalizeNearbyScanEntries(mapped)
+        } catch (_: SecurityException) {
+            emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun collectMobileRadioInfo(context: Context, heldCellNetwork: Network? = null): MobileRadioInfo {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val cellNet = heldCellNetwork ?: findActiveCellularNetwork(cm)
+        val downstreamKbps = cellNet?.let { net ->
+            cm.getNetworkCapabilities(net)?.linkDownstreamBandwidthKbps?.takeIf { it > 0 }
+        }
+        if (cellNet == null) {
+            return MobileRadioInfo(
+                networkType = if (isMobileDataEnabledSetting(context)) "Mobile Idle" else "OFF",
+                signalDbm = null,
+                signalLevel = null,
+                downstreamKbps = null
+            )
+        }
+        return try {
+            val tm = context.applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            val strengths = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                tm?.signalStrength?.cellSignalStrengths.orEmpty()
+            } else {
+                emptyList()
+            }
+            val primary = strengths.firstOrNull()
+            val radioLabel = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && primary is CellSignalStrengthNr -> "5G NR"
+                primary is CellSignalStrengthLte -> "4G LTE"
+                primary is CellSignalStrengthWcdma -> "3G HSPA"
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && primary is CellSignalStrengthTdscdma -> "3G"
+                primary is CellSignalStrengthGsm || primary is CellSignalStrengthCdma -> "2G"
+                else -> "Mobile Data"
+            }
+            val dbm = primary?.dbm?.takeIf { it in -150..-1 }
+            val level = primary?.level?.takeIf { it in 0..4 }
+            MobileRadioInfo(
+                networkType = radioLabel,
+                signalDbm = dbm,
+                signalLevel = level,
+                downstreamKbps = downstreamKbps
+            )
+        } catch (_: SecurityException) {
+            MobileRadioInfo("Mobile Data", null, null, downstreamKbps)
+        } catch (_: Exception) {
+            MobileRadioInfo("Mobile Data", null, null, downstreamKbps)
+        }
+    }
+
+    private fun roundTwoDecimals(value: Double): Double = (value * 100.0).roundToInt() / 100.0
+
+    fun runSpeedProbe(
+        network: Network?,
+        downloadBytes: Int = 1_048_576,
+        uploadBytes: Int = 262_144
+    ): SpeedProbeResult {
+        if (network == null) return SpeedProbeResult(null, null, null)
+        val pingMs = measureLockedServerLatencyMs(network)
+        val client = EndpointVault.buildServerClient(
+            network = network,
+            connectTimeoutMs = 6000L,
+            readTimeoutMs = 15000L
+        ).newBuilder()
+            .writeTimeout(15000L, TimeUnit.MILLISECONDS)
+            .callTimeout(20000L, TimeUnit.MILLISECONDS)
+            .build()
+
+        var downMbps: Double? = null
+        try {
+            val safeDownBytes = downloadBytes.coerceIn(32768, 2 * 1024 * 1024)
+            val req = Request.Builder()
+                .url("${EndpointVault.httpsBaseUrl()}/api/speedtest-probe?bytes=$safeDownBytes")
+                .get()
+                .build()
+            val startNs = System.nanoTime()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    var totalRead = 0L
+                    resp.body?.byteStream()?.use { stream ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            totalRead += n
+                        }
+                    }
+                    val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+                    if (totalRead > 0 && elapsedSec > 0.01) {
+                        downMbps = roundTwoDecimals((totalRead * 8.0) / (elapsedSec * 1_000_000.0))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        var upMbps: Double? = null
+        try {
+            val safeUpBytes = uploadBytes.coerceIn(32768, 1_048_576)
+            val payload = ByteArray(safeUpBytes) { (it and 0x5A).toByte() }
+            val body = payload.toRequestBody("application/octet-stream".toMediaType())
+            val req = Request.Builder()
+                .url("${EndpointVault.httpsBaseUrl()}/api/speedtest-probe")
+                .post(body)
+                .build()
+            val startNs = System.nanoTime()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val elapsedSec = (System.nanoTime() - startNs) / 1_000_000_000.0
+                    if (elapsedSec > 0.01) {
+                        upMbps = roundTwoDecimals((safeUpBytes * 8.0) / (elapsedSec * 1_000_000.0))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        return SpeedProbeResult(pingMs = pingMs, downloadMbps = downMbps, uploadMbps = upMbps)
     }
 
     fun deviceDisplayName(): String {

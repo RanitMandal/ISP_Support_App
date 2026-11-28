@@ -1,7 +1,13 @@
 const fs = require('fs');
 const path = require('path');
 
-const BACKUP_DATA_FILES = ['users.json', 'credit_ledger.json', 'session_history.json', 'tickets.json'];
+const BACKUP_DATA_FILES = [
+  'users.json',
+  'credit_ledger.json',
+  'session_history.json',
+  'tickets.json',
+  'diagnostics_reports.json',
+];
 
 /**
  * Creates at most one daily snapshot folder under `<dataDir>/backups/YYYY-MM-DD/`

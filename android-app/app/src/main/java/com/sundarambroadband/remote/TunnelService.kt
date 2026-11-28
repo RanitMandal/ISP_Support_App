@@ -39,10 +39,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URLEncoder
+import java.security.KeyStore
+import java.security.SecureRandom
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.HostnameVerifier
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 
 class TunnelService : Service() {
@@ -53,6 +62,7 @@ class TunnelService : Service() {
         const val ACTION_SEND_PHOTO = "com.sundarambroadband.remote.SEND_PHOTO"
         const val EXTRA_CODE = "code"
         const val EXTRA_COMPANY_NAME = "company_name"
+        const val EXTRA_TECH_NAME = "tech_name"
         const val EXTRA_PHOTO_B64 = "photo_b64"
         const val EXTRA_PHOTO_CAPTION = "photo_caption"
 
@@ -66,16 +76,24 @@ class TunnelService : Service() {
     private lateinit var connectivityManager: ConnectivityManager
 
     private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiMonitorCallback: ConnectivityManager.NetworkCallback? = null
     private var cellularCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
     private var activeCompanyName: String = "My Sundaram"
 
+    @Volatile
     private var wifiClient: OkHttpClient? = null
     private var serverClient: OkHttpClient? = null
     private var webSocket: WebSocket? = null
     @Volatile
+    private var currentWifiNet: Network? = null
+    @Volatile
     private var lockedRouterIp: String = ""
+    @Volatile
+    private var lockedRouterPort: Int = 80
+    @Volatile
+    private var lockedRouterScheme: String = "http"
     private var connectJob: Job? = null
     private var stopping = false
 
@@ -98,9 +116,10 @@ class TunnelService : Service() {
                 if (!CODE_REGEX.matches(code)) return START_NOT_STICKY
                 val companyName = intent.getStringExtra(EXTRA_COMPANY_NAME)?.takeIf { it.isNotBlank() }
                     ?: "Sundaram Broadband"
+                val techDisplayName = intent.getStringExtra(EXTRA_TECH_NAME)?.trim().orEmpty()
                 activeCompanyName = companyName
                 promoteToForeground("Connecting to $companyName...")
-                startTunnelFlow(code, companyName)
+                startTunnelFlow(code, companyName, techDisplayName)
             }
             ACTION_SEND_PHOTO -> {
                 val b64 = intent.getStringExtra(EXTRA_PHOTO_B64)?.trim() ?: return START_NOT_STICKY
@@ -125,7 +144,7 @@ class TunnelService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startTunnelFlow(code: String, companyName: String) {
+    private fun startTunnelFlow(code: String, companyName: String, techDisplayName: String) {
         stopping = false
         connectJob?.cancel()
         TunnelStateBus.update {
@@ -133,6 +152,7 @@ class TunnelService : Service() {
                 phase = TunnelPhase.CONNECTING,
                 code = code,
                 companyName = companyName,
+                techDisplayName = techDisplayName,
                 wifiName = NetworkUtils.getWifiDisplayName(this)
             )
         }
@@ -159,14 +179,11 @@ class TunnelService : Service() {
                 return@launch
             }
 
+            currentWifiNet = wifiNet
             lockedRouterIp = gatewayIp
-            wifiClient = OkHttpClient.Builder()
-                .socketFactory(wifiNet.socketFactory)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .connectTimeout(8, TimeUnit.SECONDS)
-                .readTimeout(15, TimeUnit.SECONDS)
-                .build()
+            lockedRouterPort = 80
+            lockedRouterScheme = "http"
+            wifiClient = buildWifiClientForTarget(wifiNet, "http", gatewayIp)
 
             val radio = NetworkUtils.collectWifiRadioMetrics(this@TunnelService)
             val (_, packetLossPct) = NetworkUtils.measureGatewayLatencyAndLoss(wifiNet, gatewayIp)
@@ -175,6 +192,8 @@ class TunnelService : Service() {
             TunnelStateBus.update {
                 it.copy(
                     routerIp = gatewayIp,
+                    routerPort = 80,
+                    routerScheme = "http",
                     secondaryRouters = secondaryRouters,
                     stepRouterReady = true
                 )
@@ -275,6 +294,7 @@ class TunnelService : Service() {
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 promoteToForeground("Remote Router Login active ($internetPath)")
+                registerWifiSwitchMonitor()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -338,12 +358,31 @@ class TunnelService : Service() {
             }
             "switch_router" -> {
                 val nextIp = json.optString("routerIp", "").trim()
+                val rawPort = json.optInt("routerPort", 80)
+                val nextPort = if (rawPort in 1..65535) rawPort else 80
+                val nextScheme = if (json.optString("routerScheme", "http").equals("https", ignoreCase = true)) {
+                    "https"
+                } else {
+                    "http"
+                }
                 if (NetworkUtils.isPrivateLanIp(nextIp)) {
+                    currentWifiNet?.let { wNet ->
+                        wifiClient = buildWifiClientForTarget(wNet, nextScheme, nextIp)
+                    }
                     lockedRouterIp = nextIp
+                    lockedRouterPort = nextPort
+                    lockedRouterScheme = nextScheme
+                    val label = if (nextScheme == "http" && nextPort == 80) {
+                        nextIp
+                    } else {
+                        "$nextScheme://$nextIp:$nextPort"
+                    }
                     TunnelStateBus.update {
                         it.copy(
                             routerIp = nextIp,
-                            logs = (it.logs + ActivityEntry(nowTimeLabel(), "Target switched to $nextIp")).takeLast(50)
+                            routerPort = nextPort,
+                            routerScheme = nextScheme,
+                            logs = (it.logs + ActivityEntry(nowTimeLabel(), "Target switched to $label")).takeLast(50)
                         )
                     }
                 }
@@ -379,16 +418,19 @@ class TunnelService : Service() {
         val bodyB64 = reqJson.optString("bodyBase64", "")
         val headersJson = reqJson.optJSONObject("headers")
 
-        // Strict gateway-only & path-safety validation
-        if (!NetworkUtils.isPrivateLanIp(lockedRouterIp)) return
+        // Strict private-LAN IP & path-safety validation
+        val targetIp = lockedRouterIp
+        val targetPort = lockedRouterPort
+        val targetScheme = lockedRouterScheme
+        if (!NetworkUtils.isPrivateLanIp(targetIp)) return
         val safePath = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
         if (!isSafeRelativePath(safePath)) {
             sendErrorResponse(ws, reqId, 400, "Blocked invalid router path")
             return
         }
 
-        val parsedTarget = "http://$lockedRouterIp$safePath".toHttpUrlOrNull()
-        if (parsedTarget == null || parsedTarget.host != lockedRouterIp) {
+        val parsedTarget = "$targetScheme://$targetIp:$targetPort$safePath".toHttpUrlOrNull()
+        if (parsedTarget == null || parsedTarget.host != targetIp) {
             sendErrorResponse(ws, reqId, 400, "Blocked untrusted target host")
             return
         }
@@ -559,15 +601,122 @@ class TunnelService : Service() {
         stopSelf()
     }
 
+    private fun buildWifiClientForTarget(
+        wifiNet: Network,
+        scheme: String,
+        expectedHost: String
+    ): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .socketFactory(wifiNet.socketFactory)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+
+        if (scheme == "https" && NetworkUtils.isPrivateLanIp(expectedHost)) {
+            val defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
+                init(null as KeyStore?)
+            }
+            val defaultTm = defaultTmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
+            val lanTrustManager = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {
+                    defaultTm?.checkClientTrusted(chain, authType)
+                        ?: throw CertificateException("Client cert validation unsupported")
+                }
+
+                override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
+                    if (chain.isNullOrEmpty() || authType.isNullOrBlank()) {
+                        throw CertificateException("Missing LAN certificate chain")
+                    }
+                    if (!NetworkUtils.isPrivateLanIp(expectedHost)) {
+                        throw CertificateException("Refusing custom TLS trust outside RFC1918 LAN")
+                    }
+                    if (chain.size == 1) {
+                        chain[0].verify(chain[0].publicKey)
+                    } else if (defaultTm != null) {
+                        defaultTm.checkServerTrusted(chain, authType)
+                    } else {
+                        throw CertificateException("Unable to validate router certificate chain")
+                    }
+                }
+
+                override fun getAcceptedIssuers(): Array<X509Certificate> =
+                    defaultTm?.acceptedIssuers ?: emptyArray()
+            }
+            val sslCtx = SSLContext.getInstance("TLS")
+            sslCtx.init(null, arrayOf<TrustManager>(lanTrustManager), SecureRandom())
+            builder.sslSocketFactory(sslCtx.socketFactory, lanTrustManager)
+            builder.hostnameVerifier(HostnameVerifier { hostname, _ ->
+                hostname == expectedHost && NetworkUtils.isPrivateLanIp(hostname)
+            })
+        }
+        return builder.build()
+    }
+
+    private fun registerWifiSwitchMonitor() {
+        wifiMonitorCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (stopping || network == currentWifiNet) return
+                serviceScope.launch {
+                    val newGateway = NetworkUtils.extractGatewayIp(this@TunnelService, connectivityManager, network)
+                    if (newGateway.isBlank() || !NetworkUtils.isPrivateLanIp(newGateway)) return@launch
+                    currentWifiNet = network
+                    lockedRouterIp = newGateway
+                    lockedRouterPort = 80
+                    lockedRouterScheme = "http"
+                    wifiClient = buildWifiClientForTarget(network, "http", newGateway)
+
+                    val wifiName = NetworkUtils.getWifiDisplayName(this@TunnelService)
+                    val radio = NetworkUtils.collectWifiRadioMetrics(this@TunnelService)
+                    val secRouters = NetworkUtils.discoverSecondaryRouters(network, newGateway)
+
+                    val meta = JSONObject().apply {
+                        put("routerIp", newGateway)
+                        put("routerPort", 80)
+                        put("routerScheme", "http")
+                        put("wifiName", wifiName)
+                        put("secondaryRouters", JSONArray(secRouters))
+                        if (radio.rssiDbm != null) put("signalDbm", radio.rssiDbm)
+                        if (radio.quality.isNotBlank()) put("signalQuality", radio.quality)
+                        if (radio.bandLabel.isNotBlank()) put("bandLabel", radio.bandLabel)
+                        if (radio.linkSpeedMbps != null) put("linkSpeedMbps", radio.linkSpeedMbps)
+                    }
+                    webSocket?.send(JSONObject().put("type", "meta_update").put("meta", meta).toString())
+
+                    TunnelStateBus.update {
+                        it.copy(
+                            routerIp = newGateway,
+                            routerPort = 80,
+                            routerScheme = "http",
+                            wifiName = wifiName,
+                            secondaryRouters = secRouters,
+                            logs = (it.logs + ActivityEntry(nowTimeLabel(), "Switched Wi-Fi to $wifiName ($newGateway)")).takeLast(50)
+                        )
+                    }
+                }
+            }
+        }
+        wifiMonitorCallback = cb
+        runCatching { connectivityManager.registerNetworkCallback(req, cb) }
+    }
+
     private fun cleanupResources() {
         connectJob?.cancel()
         connectJob = null
         runCatching { webSocket?.close(1000, "Stopped") }
         webSocket = null
+        wifiMonitorCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
+        wifiMonitorCallback = null
         wifiCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
         wifiCallback = null
         cellularCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
         cellularCallback = null
+        currentWifiNet = null
     }
 
     private fun promoteToForeground(statusText: String) {

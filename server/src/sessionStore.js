@@ -46,9 +46,17 @@ function sanitizeSecondaryRouters(rawList, primaryIp, fallbackList = []) {
         .map((s) => s.trim());
   const out = [];
   for (const item of items) {
-    if (isPrivateLanIpv4(item) && item !== primaryIp && !out.includes(item)) {
-      out.push(item);
-      if (out.length >= 4) break;
+    const clean = String(item || '').trim();
+    const match = clean.match(/^([0-9.]+)(?::(\d{1,5}))?$/);
+    if (!match) continue;
+    const ip = match[1];
+    const port = match[2] ? Number(match[2]) : null;
+    if (!isPrivateLanIpv4(ip)) continue;
+    if (port !== null && (!Number.isInteger(port) || port < 1 || port > 65535)) continue;
+    const norm = port && port !== 80 ? `${ip}:${port}` : ip;
+    if (norm !== primaryIp && !out.includes(norm)) {
+      out.push(norm);
+      if (out.length >= 8) break;
     }
   }
   return out;
@@ -60,6 +68,18 @@ function sanitizePhoneMeta(meta = {}, current = {}) {
       ? sanitizeRouterIp(meta.routerIp, current.routerIp || '192.168.0.1')
       : current.routerIp || '192.168.0.1';
 
+  const routerPort =
+    meta.routerPort !== undefined
+      ? sanitizeIntRange(meta.routerPort, 1, 65535, current.routerPort || 80)
+      : current.routerPort || 80;
+
+  const routerScheme =
+    meta.routerScheme !== undefined
+      ? meta.routerScheme === 'https'
+        ? 'https'
+        : 'http'
+      : current.routerScheme || 'http';
+
   return {
     deviceModel:
       meta.deviceModel !== undefined
@@ -70,6 +90,8 @@ function sanitizePhoneMeta(meta = {}, current = {}) {
         ? sanitizeShortText(meta.wifiName, current.wifiName || 'Wi-Fi', 64)
         : current.wifiName || 'Wi-Fi',
     routerIp,
+    routerPort,
+    routerScheme,
     internetPath:
       meta.internetPath !== undefined
         ? sanitizeShortText(meta.internetPath, current.internetPath || 'Wi-Fi', 32)
@@ -279,6 +301,8 @@ class SessionStore {
         deviceModel: '',
         wifiName: '',
         routerIp: '',
+        routerPort: 80,
+        routerScheme: 'http',
         internetPath: '',
         signalDbm: null,
         signalQuality: '',
@@ -352,7 +376,12 @@ class SessionStore {
   updatePhoneMeta(code, meta = {}) {
     const session = this.getByCode(code);
     if (!session) return null;
-    session.phoneMeta = sanitizePhoneMeta(meta, session.phoneMeta);
+    const prevIp = session.phoneMeta && session.phoneMeta.routerIp;
+    const nextMeta = { ...meta };
+    if (nextMeta.routerIp && nextMeta.routerIp !== prevIp && nextMeta.routerBrand === undefined) {
+      nextMeta.routerBrand = '';
+    }
+    session.phoneMeta = sanitizePhoneMeta(nextMeta, session.phoneMeta);
     this.emitChange('session_updated', session);
     return session;
   }

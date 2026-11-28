@@ -55,6 +55,17 @@
                 android:text="Verified ISP support team"
                 android:textColor="@color/green_ok"
                 android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tvConsentTechName"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="Requested by: Support"
+                android:textColor="@color/text_primary"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
         </LinearLayout>
     </LinearLayout>
 

@@ -7,6 +7,7 @@ const { WebSocketServer } = require('ws');
 const { AuthManager, InsufficientCreditsError, sanitizeHttpsUrl } = require('./auth');
 const { SessionStore, isPrivateLanIpv4 } = require('./sessionStore');
 const { TicketStore } = require('./ticketStore');
+const { ReportStore } = require('./reportStore');
 const { runDailyBackup } = require('./backup');
 const { extractSubdomainSessionId, forwardHttpToPhone } = require('./proxyHandler');
 const { createMockRouterApp } = require('./mockRouter');
@@ -70,6 +71,7 @@ function createAppServer(options = {}) {
   const store = options.store || new SessionStore({ dataDir });
   const auth = options.auth || new AuthManager({ dataDir, defaultCompanyName: ispName });
   const tickets = options.tickets || new TicketStore({ dataDir });
+  const reports = options.reports || new ReportStore({ dataDir });
   if (options.enableDailyBackup !== false) {
     runDailyBackup(dataDir);
   }
@@ -102,7 +104,10 @@ function createAppServer(options = {}) {
   const smallJsonParser = [express.json({ limit: '64kb' }), sanitizeJsonBody];
   const codeAttempts = new Map();
   const ticketAttempts = new Map();
+  const reportAttempts = new Map();
+  const speedProbeAttempts = new Map();
   const httpBuckets = new Map();
+  const SPEED_PROBE_CHUNK = Buffer.alloc(65536, 0x53);
   const MAX_TRACKED_IPS = 10000;
 
   function getClientIp(req) {
@@ -150,12 +155,16 @@ function createAppServer(options = {}) {
   }
 
   function checkAndRecordTicketLimit(ip, limit = 5, windowMs = 15 * 60 * 1000) {
+    return checkAndRecordBucket(ticketAttempts, ip, limit, windowMs);
+  }
+
+  function checkAndRecordBucket(map, ip, limit, windowMs) {
     const key = String(ip || 'unknown').slice(0, 64);
     const now = Date.now();
-    pruneOldMapEntries(ticketAttempts, windowMs);
-    const rec = ticketAttempts.get(key);
+    pruneOldMapEntries(map, windowMs);
+    const rec = map.get(key);
     if (!rec || now - rec.windowStart > windowMs) {
-      ticketAttempts.set(key, { count: 1, windowStart: now });
+      map.set(key, { count: 1, windowStart: now });
       return true;
     }
     if (rec.count >= limit) return false;
@@ -581,16 +590,42 @@ function createAppServer(options = {}) {
     if (!canAccessSession(req.staffUser, existing)) {
       return res.status(403).json({ error: 'Forbidden: session belongs to another account' });
     }
-    const targetIp = String((req.body || {}).routerIp || '').trim();
-    const allowedTargets = [
-      existing.phoneMeta?.routerIp,
-      ...((existing.phoneMeta && existing.phoneMeta.secondaryRouters) || []),
-    ].filter(Boolean);
-    if (!isPrivateLanIpv4(targetIp) || !allowedTargets.includes(targetIp)) {
-      return res.status(400).json({ error: 'Target router IP is not a detected LAN router for this customer' });
+    const body = req.body || {};
+    const rawTarget = String(body.target || body.routerIp || '').trim();
+    let parsedScheme = body.routerScheme === 'https' ? 'https' : 'http';
+    let targetIp = rawTarget;
+    let parsedPort = body.routerPort !== undefined ? Number(body.routerPort) : NaN;
+
+    const urlMatch = rawTarget.match(/^(?:(https?):\/\/)?(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?\/?$/i);
+    if (urlMatch) {
+      if (urlMatch[1]) parsedScheme = urlMatch[1].toLowerCase() === 'https' ? 'https' : 'http';
+      targetIp = urlMatch[2];
+      if (urlMatch[3] && !Number.isFinite(parsedPort)) parsedPort = Number(urlMatch[3]);
     }
-    existing.ws.send(JSON.stringify({ type: 'switch_router', routerIp: targetIp }));
-    return res.json({ ok: true, routerIp: targetIp });
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      parsedPort = parsedScheme === 'https' ? 443 : 80;
+    }
+
+    if (!isPrivateLanIpv4(targetIp)) {
+      return res.status(400).json({ error: 'Target must be a valid private LAN IPv4 address (192.168.x.x / 10.x.x.x / 172.16-31.x.x)' });
+    }
+
+    store.updatePhoneMeta(req.params.code, {
+      routerIp: targetIp,
+      routerPort: parsedPort,
+      routerScheme: parsedScheme,
+      routerBrand: '',
+    });
+    store.addActivity(existing, `Target router switched to ${parsedScheme}://${targetIp}:${parsedPort}`);
+    existing.ws.send(
+      JSON.stringify({
+        type: 'switch_router',
+        routerIp: targetIp,
+        routerPort: parsedPort,
+        routerScheme: parsedScheme,
+      })
+    );
+    return res.json({ ok: true, routerIp: targetIp, routerPort: parsedPort, routerScheme: parsedScheme });
   });
 
   app.post('/api/sessions/:code/extend', requireStaffApi, (req, res) => {
@@ -712,6 +747,108 @@ function createAppServer(options = {}) {
     }
   });
 
+  // Built-in Rate-Limited ISP Speedtest Probe (<= 2 MB) & Field Diagnostics Fetcher Reports
+  app.get('/api/speedtest-probe', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkAndRecordBucket(speedProbeAttempts, ip, 25, 5 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Speedtest probe rate limit exceeded. Wait a few minutes.' });
+    }
+    const rawBytes = Number(req.query.bytes || 1048576);
+    const totalBytes = Math.min(2 * 1024 * 1024, Math.max(32768, Number.isFinite(rawBytes) ? Math.floor(rawBytes) : 1048576));
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', String(totalBytes));
+    res.setHeader('Cache-Control', 'no-store');
+    let remaining = totalBytes;
+    while (remaining > 0) {
+      const size = Math.min(remaining, SPEED_PROBE_CHUNK.length);
+      res.write(size === SPEED_PROBE_CHUNK.length ? SPEED_PROBE_CHUNK : SPEED_PROBE_CHUNK.subarray(0, size));
+      remaining -= size;
+    }
+    return res.end();
+  });
+
+  app.post('/api/speedtest-probe', express.raw({ type: '*/*', limit: '2mb' }), (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkAndRecordBucket(speedProbeAttempts, ip, 25, 5 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Speedtest probe rate limit exceeded. Wait a few minutes.' });
+    }
+    const receivedBytes = Buffer.isBuffer(req.body) ? req.body.length : 0;
+    return res.json({ ok: true, receivedBytes });
+  });
+
+  app.post('/api/diagnostics-report', smallJsonParser, (req, res) => {
+    if (isFromRouterContext(req) || !isSameOriginMutationValid(req)) {
+      return res.status(403).json({ error: 'Forbidden request context' });
+    }
+    const ip = getClientIp(req);
+    if (!checkAndRecordBucket(reportAttempts, ip, 6, 15 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many diagnostics reports sent. Please wait 15 minutes.' });
+    }
+    try {
+      const body = req.body || {};
+      const resolvedAdmin = auth.resolveAdminUsername(body.resellerAdmin);
+      const report = reports.createReport({
+        ...body,
+        ownerAdmin: resolvedAdmin,
+      });
+      return res.status(201).json({ ok: true, report });
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
+  });
+
+  app.get('/api/diagnostics-reports', requireStaffApi, (req, res) => {
+    const visible = reports.listPublicReports().filter((r) => canAccessTicket(req.staffUser, r));
+    res.json({ reports: visible });
+  });
+
+  app.post('/api/diagnostics-reports/:id/create-code', requireStaffApi, (req, res) => {
+    const existing = reports.getById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Diagnostics report not found' });
+    if (!canAccessTicket(req.staffUser, existing)) {
+      return res.status(403).json({ error: 'Forbidden: report belongs to another tenant' });
+    }
+    const actor = auth.getPublicUser(req.staffUser.username);
+    if (!actor || !actor.active) {
+      return res.status(403).json({ error: 'Account inactive or suspended' });
+    }
+    if (actor.role !== 'super_admin' && (actor.credits || 0) < 1) {
+      return res.status(402).json({
+        code: 'INSUFFICIENT_CREDITS',
+        error: 'Insufficient tokens (0 left). Contact your Admin or Super Admin to add tokens.',
+      });
+    }
+    const session = store.createSession({
+      customerName: existing.customerName,
+      customerId: existing.phone,
+      createdBy: actor.username,
+      ownerAdmin: resolveSessionOwnerAdmin(actor),
+    });
+    try {
+      const { remainingCredits } = auth.consumeCreditForSession(
+        actor.username,
+        `Report ${existing.id} -> Code ${session.code}`
+      );
+      const updatedReport = reports.assignCode(existing.id, session.code);
+      const pub = store.toPublicSession(session);
+      return res.status(201).json({
+        ok: true,
+        report: updatedReport,
+        session: {
+          ...pub,
+          remainingCredits,
+          routerUrl: buildRouterUrl(req, pub, { wildcardDomain, publicProtocol }),
+        },
+      });
+    } catch (err) {
+      store.deleteSession(session.code);
+      if (err instanceof InsufficientCreditsError) {
+        return res.status(402).json({ code: 'INSUFFICIENT_CREDITS', error: err.message });
+      }
+      return res.status(400).json({ error: err.message });
+    }
+  });
+
   // Public Customer App Config, Deep Link Landing Page & Android Asset Links
   app.get('/api/app-config', (_req, res) => {
     const b = auth.getPublicPlatformBranding();
@@ -721,8 +858,8 @@ function createAppServer(options = {}) {
     } catch {
       updateUrl = '';
     }
-    const latestCode = Number(process.env.APP_LATEST_VERSION_CODE || 10);
-    const latestName = String(process.env.APP_LATEST_VERSION_NAME || '1.5.0').slice(0, 24);
+    const latestCode = Number(process.env.APP_LATEST_VERSION_CODE || 11);
+    const latestName = String(process.env.APP_LATEST_VERSION_NAME || '1.6.0').slice(0, 24);
     res.json({
       ok: true,
       branding: {
@@ -826,10 +963,13 @@ function createAppServer(options = {}) {
       return res.status(404).json({ valid: false, error: 'Invalid or expired 6-digit code' });
     }
     const branding = auth.resolveEffectiveBranding(session.createdBy);
+    const creator = auth.getPublicUser(session.createdBy);
+    const techDisplayName = (creator && creator.displayName) || session.createdBy;
     return res.json({
       valid: true,
       ispName: branding.companyName,
       companyName: branding.companyName,
+      techDisplayName,
       hasCustomLogo: Boolean(branding.logoDataUrl),
       durationMinutes: store.durationMinutes,
       supportPhone: branding.supportPhone,
@@ -1012,7 +1152,7 @@ function createAppServer(options = {}) {
 
   wss.on('connection', (ws, _req, url) => {
     if (url.pathname === '/ws/panel') {
-      handlePanelWebSocket(ws, store, auth, tickets, ws._staffUser, {
+      handlePanelWebSocket(ws, store, auth, tickets, reports, ws._staffUser, {
         ispName,
         wildcardDomain,
         publicProtocol,
@@ -1025,7 +1165,7 @@ function createAppServer(options = {}) {
     }
   });
 
-  return { app, server, wss, store, auth, tickets };
+  return { app, server, wss, store, auth, tickets, reports };
 }
 
 function buildRouterUrl(req, session, { wildcardDomain, publicProtocol }) {
@@ -1037,7 +1177,7 @@ function buildRouterUrl(req, session, { wildcardDomain, publicProtocol }) {
   return `${proto}://${host}/r/${session.code}/`;
 }
 
-function handlePanelWebSocket(ws, store, auth, tickets, staffUser, config) {
+function handlePanelWebSocket(ws, store, auth, tickets, reports, staffUser, config) {
   const sendSnapshot = () => {
     if (ws.readyState !== 1) return;
     const freshUser = auth.getPublicUser(staffUser.username);
@@ -1052,6 +1192,9 @@ function handlePanelWebSocket(ws, store, auth, tickets, staffUser, config) {
     const visibleTickets = tickets
       .listPublicTickets()
       .filter((t) => canAccessTicket(freshUser, t));
+    const visibleReports = reports
+      .listPublicReports()
+      .filter((r) => canAccessTicket(freshUser, r));
 
     ws.send(
       JSON.stringify({
@@ -1062,6 +1205,7 @@ function handlePanelWebSocket(ws, store, auth, tickets, staffUser, config) {
         user: freshUser,
         sessions: visibleSessions,
         tickets: visibleTickets,
+        reports: visibleReports,
       })
     );
   };
@@ -1070,10 +1214,12 @@ function handlePanelWebSocket(ws, store, auth, tickets, staffUser, config) {
   const unsubStore = store.subscribe(() => sendSnapshot());
   const unsubAuth = auth.subscribe(() => sendSnapshot());
   const unsubTickets = tickets.subscribe(() => sendSnapshot());
+  const unsubReports = reports.subscribe(() => sendSnapshot());
   const cleanup = () => {
     unsubStore();
     unsubAuth();
     unsubTickets();
+    unsubReports();
   };
   ws.on('close', cleanup);
   ws.on('error', cleanup);
@@ -1091,6 +1237,8 @@ function handlePhoneWebSocket(ws, url, store, onFailure) {
     deviceModel: url.searchParams.get('device') || 'Android Phone',
     wifiName: url.searchParams.get('wifi') || 'Home Wi-Fi',
     routerIp: url.searchParams.get('routerIp') || '192.168.0.1',
+    routerPort: url.searchParams.get('routerPort'),
+    routerScheme: url.searchParams.get('routerScheme'),
     internetPath: url.searchParams.get('path') || 'Wi-Fi',
     signalDbm: url.searchParams.get('rssi'),
     signalQuality: url.searchParams.get('quality'),

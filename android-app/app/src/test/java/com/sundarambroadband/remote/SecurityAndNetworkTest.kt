@@ -103,4 +103,36 @@ class SecurityAndNetworkTest {
         assertTrue(report.contains("25% loss"))
         assertTrue(report.contains("Mobile Data Backup: Ready"))
     }
+
+    @Test
+    fun wifiFrequencyAndNearbyScanSanitizationWork() {
+        assertEquals(1, NetworkUtils.frequencyToChannel(2412))
+        assertEquals(6, NetworkUtils.frequencyToChannel(2437))
+        assertEquals(14, NetworkUtils.frequencyToChannel(2484))
+        assertEquals(36, NetworkUtils.frequencyToChannel(5180))
+        assertEquals(149, NetworkUtils.frequencyToChannel(5745))
+        assertEquals(33, NetworkUtils.frequencyToChannel(6115))
+        assertEquals(null, NetworkUtils.frequencyToChannel(900))
+
+        assertEquals("2.4 GHz", NetworkUtils.classifyBandFromFreq(2437))
+        assertEquals("5 GHz", NetworkUtils.classifyBandFromFreq(5745))
+        assertEquals("6 GHz", NetworkUtils.classifyBandFromFreq(6115))
+        assertEquals("", NetworkUtils.classifyBandFromFreq(900))
+
+        val normalized = NetworkUtils.normalizeNearbyScanEntries(
+            listOf(
+                NearbyWifiAp("NeighborNet", "2.4 GHz", 1, -78, 2412),
+                NearbyWifiAp("NeighborNet", "2.4 GHz", 1, -61, 2412),
+                NearbyWifiAp(" ", "5 GHz", 36, -65, 5180),
+                NearbyWifiAp("NeighborNet", "5 GHz", 149, -52, 5745)
+            ),
+            maxEntries = 3
+        )
+        assertEquals(3, normalized.size)
+        assertEquals(-52, normalized[0].rssiDbm)
+        assertEquals("NeighborNet", normalized[0].ssid)
+        assertEquals("5 GHz", normalized[0].band)
+        assertEquals(-61, normalized[1].rssiDbm)
+        assertEquals("(Hidden SSID)", normalized[2].ssid)
+    }
 }

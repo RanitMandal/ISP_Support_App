@@ -2,7 +2,7 @@
 
 A full-stack **Remote Router Support & Customer Self-Care Platform** built for **Sundaram Broadband** and white-label partner ISPs. Technicians generate a one-time 6-digit support code from the web portal and remotely manage customer home Wi-Fi routers / ONUs **even when the customer's broadband WAN link is offline** (by automatically routing tunnel traffic over Mobile Data while keeping Wi-Fi bound to the local LAN router).
 
-**Current Release:** Customer App **v1.5.0** (`versionCode 10`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`)
+**Current Release:** Customer App **v1.6.0** (`versionCode 11`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`)
 
 ---
 
@@ -104,7 +104,7 @@ ISP/
     ├── build.gradle.kts
     ├── settings.gradle.kts
     └── app/
-        ├── build.gradle.kts           # v1.4.0 (versionCode 8), compileSdk/targetSdk 36
+        ├── build.gradle.kts           # v1.6.0 (versionCode 11), compileSdk/targetSdk 36
         ├── proguard-rules.pro
         └── src/
             ├── main/
@@ -159,5 +159,5 @@ When updating an existing Linux VPS without overwriting live users, tokens, sess
 
 Full version-by-version release notes (**Added**, **Changed**, **Upgraded**, **Removed**, **Security**, and **Verified** test/build records) are maintained in [`CHANGELOG.md`](./CHANGELOG.md).
 
-- **Latest Release:** [`v1.5.0`](./CHANGELOG.md#v150--2026-11-27) — Customer Callback Tickets, Router Vendor Auto-Detect, `+15m` Session Extend, Sound Chime, Live Wi-Fi Signal Meter, Pulsing Dot, Searchable History, Daily Non-Secret Backup, & DDoS/Security Test Suite.
-- **Previous Releases:** [`v1.4.1`](./CHANGELOG.md#v141--2026-11-27) (UI Overhaul + AnyDesk-style Server Status Bar) · [`v1.4.0`](./CHANGELOG.md#v140--2026-11-27) (Multi-Tenant Platform + Self-Care + Diagnostics + Deep Links).
+- **Latest Release:** [`v1.6.0`](./CHANGELOG.md#v160--2026-11-28) — Double Router & Cross-Subnet ONU Support (Custom `IP[:Port]` / `https://` + Live Wi-Fi Switch Rebind), Mobile Wi-Fi Scan + Built-In Speedtest + Mobile Signal/Speed Fetcher, Connected By Tech Display Name, & DDoS/Security Hardening.
+- **Previous Releases:** [`v1.5.0`](./CHANGELOG.md#v150--2026-11-27) (Callback Tickets + Vendor Detect + `+15m` Extend + Sound + Live Signal Meter) · [`v1.4.1`](./CHANGELOG.md#v141--2026-11-27) (UI Overhaul + AnyDesk-style Server Status Bar) · [`v1.4.0`](./CHANGELOG.md#v140--2026-11-27) (Multi-Tenant Platform + Self-Care + Diagnostics + Deep Links).

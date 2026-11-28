@@ -28,6 +28,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -47,6 +48,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -132,6 +134,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var ivActiveBrandLogo: ImageView
     private lateinit var tvActiveBrandTitle: TextView
+    private lateinit var tvActiveConnectedBy: TextView
     private lateinit var tvTimerRemaining: TextView
     private lateinit var tvActivePath: TextView
     private lateinit var tvActiveBytes: TextView
@@ -318,6 +321,7 @@ class MainActivity : AppCompatActivity() {
 
         ivActiveBrandLogo = findViewById(R.id.ivActiveBrandLogo)
         tvActiveBrandTitle = findViewById(R.id.tvActiveBrandTitle)
+        tvActiveConnectedBy = findViewById(R.id.tvActiveConnectedBy)
         tvTimerRemaining = findViewById(R.id.tvTimerRemaining)
         tvActivePath = findViewById(R.id.tvActivePath)
         tvActiveBytes = findViewById(R.id.tvActiveBytes)
@@ -461,6 +465,13 @@ class MainActivity : AppCompatActivity() {
                             ivActiveBrandLogo.setImageResource(R.drawable.ic_sundaram_icon)
                         }
                         tvActiveBrandTitle.text = "$brand can open your router"
+                        val techName = state.techDisplayName.trim()
+                        if (techName.isNotEmpty()) {
+                            tvActiveConnectedBy.text = "${currentStrings().connectedByPrefix} $techName"
+                            tvActiveConnectedBy.visibility = View.VISIBLE
+                        } else {
+                            tvActiveConnectedBy.visibility = View.GONE
+                        }
                         tvActivePath.text = state.internetPath
                         tvActiveBytes.text = NetworkUtils.formatBytes(state.bytesUsed)
                         renderActivityRows(llActivityLog, state.logs)
@@ -888,6 +899,7 @@ class MainActivity : AppCompatActivity() {
                 val companyName = validation.optString("companyName")
                     .ifBlank { validation.optString("ispName", "Sundaram Broadband") }
                     .ifBlank { "Sundaram Broadband" }
+                val techDisplayName = validation.optString("techDisplayName", "").trim()
                 val durationMinutes = validation.optInt("durationMinutes", 30).coerceIn(5, 180)
                 val hasCustomLogo = validation.optBoolean("hasCustomLogo", false)
                 val logoBitmap = if (hasCustomLogo) fetchBrandLogo(code) else null
@@ -898,7 +910,7 @@ class MainActivity : AppCompatActivity() {
 
                 TunnelStateBus.activeBrandLogo = logoBitmap
                 sheet.dismiss()
-                showConsentDialog(code, companyName, durationMinutes, logoBitmap)
+                showConsentDialog(code, companyName, techDisplayName, durationMinutes, logoBitmap)
             }
         }
 
@@ -1047,6 +1059,7 @@ class MainActivity : AppCompatActivity() {
     private fun showConsentDialog(
         code: String,
         companyName: String,
+        techDisplayName: String,
         durationMinutes: Int,
         logoBitmap: Bitmap?
     ) {
@@ -1061,6 +1074,13 @@ class MainActivity : AppCompatActivity() {
             ivLogo.setImageResource(R.drawable.ic_sundaram_icon)
         }
         view.findViewById<TextView>(R.id.tvConsentBrandName).text = companyName
+        val tvTechName = view.findViewById<TextView>(R.id.tvConsentTechName)
+        if (techDisplayName.isNotBlank()) {
+            tvTechName.text = "${currentStrings().requestedByPrefix} $techDisplayName"
+            tvTechName.visibility = View.VISIBLE
+        } else {
+            tvTechName.visibility = View.GONE
+        }
 
         val routerIp = latestDiagnostics?.routerIp?.takeIf { NetworkUtils.isPrivateLanIp(it) } ?: "192.168.0.1"
         view.findViewById<TextView>(R.id.tvConsentBullet1).text =
@@ -1076,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnAllow.setOnClickListener {
             dialog.dismiss()
-            startTunnelService(code, companyName)
+            startTunnelService(code, companyName, techDisplayName)
         }
         view.findViewById<View>(R.id.btnConsentDeny).setOnClickListener {
             dialog.dismiss()
@@ -1321,6 +1341,7 @@ class MainActivity : AppCompatActivity() {
     private fun showMoreServicesDialog() {
         val s = currentStrings()
         val items = arrayOf(
+            s.toolDiagnosticsFetcher,
             s.toolCallbackTicket,
             s.toolLiveSignalMeter,
             s.toolPlans,
@@ -1331,11 +1352,12 @@ class MainActivity : AppCompatActivity() {
             .setTitle("${brandCompanyName} Services")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showRequestCallbackDialog()
-                    1 -> showLiveSignalMeterDialog()
-                    2 -> WebPortalActivity.launch(this, s.toolPlans, brandPlansUrl)
-                    3 -> WebPortalActivity.launch(this, s.toolTvOtt, brandTvOttUrl)
-                    4 -> openWhatsAppNewConnection()
+                    0 -> showFieldFetcherDialog()
+                    1 -> showRequestCallbackDialog()
+                    2 -> showLiveSignalMeterDialog()
+                    3 -> WebPortalActivity.launch(this, s.toolPlans, brandPlansUrl)
+                    4 -> WebPortalActivity.launch(this, s.toolTvOtt, brandTvOttUrl)
+                    5 -> openWhatsAppNewConnection()
                 }
             }
             .setNegativeButton(s.btnCancelConnect, null)
@@ -1455,43 +1477,58 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun submitTicketToServer(name: String, phone: String, issue: String, notes: String) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            val diag = latestDiagnostics
-            val bodyJson = JSONObject().apply {
-                put("customerName", name)
-                put("phone", phone)
-                put("issue", issue)
-                put("notes", notes)
-                if (diag != null) {
-                    put(
-                        "diagnostics",
-                        JSONObject().apply {
-                            put("wifiName", diag.wifiName)
-                            put("routerIp", diag.routerIp)
-                            if (diag.signalDbm != null) put("signalDbm", diag.signalDbm)
-                            put("bandLabel", diag.bandLabel)
-                            if (diag.packetLossPct != null) put("packetLossPct", diag.packetLossPct)
-                            if (diag.routerLatencyMs != null) put("gatewayLatencyMs", diag.routerLatencyMs)
-                            put("deviceModel", NetworkUtils.deviceDisplayName())
-                        }
-                    )
-                }
+        val diag = latestDiagnostics
+        val bodyJson = JSONObject().apply {
+            put("customerName", name)
+            put("phone", phone)
+            put("issue", issue)
+            put("notes", notes)
+            if (diag != null) {
+                put(
+                    "diagnostics",
+                    JSONObject().apply {
+                        put("wifiName", diag.wifiName)
+                        put("routerIp", diag.routerIp)
+                        if (diag.signalDbm != null) put("signalDbm", diag.signalDbm)
+                        put("bandLabel", diag.bandLabel)
+                        if (diag.packetLossPct != null) put("packetLossPct", diag.packetLossPct)
+                        if (diag.routerLatencyMs != null) put("gatewayLatencyMs", diag.routerLatencyMs)
+                        put("deviceModel", NetworkUtils.deviceDisplayName())
+                    }
+                )
             }
+        }
+        postPublicJson(
+            endpointPath = "/api/tickets",
+            bodyJson = bodyJson,
+            fallbackError = "Could not send request. Check internet or use WhatsApp.",
+            onSuccess = { parsed ->
+                val tid = parsed.optJSONObject("ticket")?.optString("id").orEmpty()
+                "Request $tid received! Support will call you soon."
+            }
+        )
+    }
 
+    private fun postPublicJson(
+        endpointPath: String,
+        bodyJson: JSONObject,
+        fallbackError: String,
+        onSuccess: (JSONObject) -> String
+    ) {
+        lifecycleScope.launch(Dispatchers.IO) {
             val baseUrl = EndpointVault.httpsBaseUrl()
-            var feedback = "Could not send request. Check internet or use WhatsApp."
+            var feedback = fallbackError
             for (client in buildServerClients()) {
                 try {
                     val req = Request.Builder()
-                        .url("$baseUrl/api/tickets")
+                        .url("$baseUrl$endpointPath")
                         .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
                     client.newCall(req).execute().use { resp ->
                         val text = resp.body?.string() ?: ""
                         val parsed = runCatching { JSONObject(text) }.getOrNull()
                         if (resp.isSuccessful && parsed?.optBoolean("ok", false) == true) {
-                            val tid = parsed.optJSONObject("ticket")?.optString("id") ?: ""
-                            feedback = "Request $tid received! Support will call you soon."
+                            feedback = onSuccess(parsed)
                             withContext(Dispatchers.Main) {
                                 Toast.makeText(this@MainActivity, feedback, Toast.LENGTH_LONG).show()
                             }
@@ -1510,6 +1547,176 @@ class MainActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 Toast.makeText(this@MainActivity, feedback, Toast.LENGTH_LONG).show()
             }
+        }
+    }
+
+    private fun showFieldFetcherDialog() {
+        val s = currentStrings()
+        val scroll = ScrollView(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(52, 24, 52, 16)
+        }
+        scroll.addView(container)
+
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+        }
+        val tvSummary = TextView(this).apply {
+            text = "Collecting Wi-Fi scan, Wi-Fi speedtest, and mobile signal/speed..."
+            textSize = 13f
+            setPadding(0, 12, 0, 16)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
+        }
+        val etName = EditText(this).apply { hint = "Customer Name (optional)" }
+        val etPhone = EditText(this).apply {
+            hint = "Mobile Number (optional, 10 digits)"
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+        }
+        val etNotes = EditText(this).apply { hint = "Location / issue note (optional)" }
+
+        container.addView(progressBar)
+        container.addView(tvSummary)
+        container.addView(etName)
+        container.addView(etPhone)
+        container.addView(etNotes)
+
+        var readyPayload: JSONObject? = null
+        var probeJob: Job? = null
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(s.toolDiagnosticsFetcher)
+            .setView(scroll)
+            .setPositiveButton(s.sendReportToIsp) { _, _ ->
+                val payload = readyPayload ?: return@setPositiveButton
+                payload.put("customerName", etName.text.toString().trim().ifBlank { "Customer" })
+                payload.put("phone", etPhone.text.toString().trim())
+                payload.put("notes", etNotes.text.toString().trim())
+                postPublicJson(
+                    endpointPath = "/api/diagnostics-report",
+                    bodyJson = payload,
+                    fallbackError = "Could not upload diagnostics report. Check internet.",
+                    onSuccess = { parsed ->
+                        val rid = parsed.optJSONObject("report")?.optString("id").orEmpty()
+                        "Report $rid sent to ISP!"
+                    }
+                )
+            }
+            .setNegativeButton(s.troubleshootOk, null)
+            .create()
+
+        dlg.setOnDismissListener { probeJob?.cancel() }
+        dlg.show()
+        val sendBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+        sendBtn.isEnabled = false
+
+        probeJob = lifecycleScope.launch {
+            val resultPair = withContext(Dispatchers.IO) {
+                val diag = NetworkUtils.collectDiagnostics(this@MainActivity, heldCellularNetwork)
+                val nearby = NetworkUtils.scanNearbyWifi(this@MainActivity)
+                val mobileRadio = NetworkUtils.collectMobileRadioInfo(this@MainActivity, heldCellularNetwork)
+                val wifiNet = NetworkUtils.findActiveWifiNetwork(connectivityManager)
+                val cellNet = heldCellularNetwork ?: NetworkUtils.findActiveCellularNetwork(connectivityManager)
+                val wifiSpeed = if (wifiNet != null && diag.wifiHasInternet) {
+                    NetworkUtils.runSpeedProbe(wifiNet, downloadBytes = 1_048_576, uploadBytes = 262_144)
+                } else {
+                    SpeedProbeResult(null, null, null)
+                }
+                val cellSpeed = if (cellNet != null) {
+                    NetworkUtils.runSpeedProbe(cellNet, downloadBytes = 524_288, uploadBytes = 131_072)
+                } else {
+                    SpeedProbeResult(null, null, null)
+                }
+
+                val nearbyArr = JSONArray()
+                for (ap in nearby) {
+                    nearbyArr.put(
+                        JSONObject().apply {
+                            put("ssid", ap.ssid)
+                            put("band", ap.band)
+                            if (ap.channel != null) put("channel", ap.channel)
+                            put("rssiDbm", ap.rssiDbm)
+                            put("frequencyMhz", ap.frequencyMhz)
+                        }
+                    )
+                }
+
+                val json = JSONObject().apply {
+                    put("deviceModel", NetworkUtils.deviceDisplayName())
+                    put(
+                        "wifi",
+                        JSONObject().apply {
+                            put("ssid", diag.wifiName)
+                            if (NetworkUtils.isPrivateLanIp(diag.routerIp)) put("gatewayIp", diag.routerIp)
+                            if (diag.signalDbm != null) put("rssiDbm", diag.signalDbm)
+                            put("quality", diag.signalQuality)
+                            put("band", diag.bandLabel)
+                            if (diag.linkSpeedMbps != null) put("linkSpeedMbps", diag.linkSpeedMbps)
+                            if (diag.routerLatencyMs != null) put("gatewayPingMs", diag.routerLatencyMs)
+                            if (diag.packetLossPct != null) put("packetLossPct", diag.packetLossPct)
+                            if (wifiSpeed.downloadMbps != null) put("downloadMbps", wifiSpeed.downloadMbps)
+                            if (wifiSpeed.uploadMbps != null) put("uploadMbps", wifiSpeed.uploadMbps)
+                            if (wifiSpeed.pingMs != null) put("serverPingMs", wifiSpeed.pingMs)
+                        }
+                    )
+                    put(
+                        "mobile",
+                        JSONObject().apply {
+                            put("networkType", mobileRadio.networkType)
+                            if (mobileRadio.signalDbm != null) put("signalDbm", mobileRadio.signalDbm)
+                            if (mobileRadio.signalLevel != null) put("signalLevel", mobileRadio.signalLevel)
+                            if (mobileRadio.downstreamKbps != null) put("downstreamKbps", mobileRadio.downstreamKbps)
+                            if (cellSpeed.downloadMbps != null) put("downloadMbps", cellSpeed.downloadMbps)
+                            if (cellSpeed.uploadMbps != null) put("uploadMbps", cellSpeed.uploadMbps)
+                            if (cellSpeed.pingMs != null) put("serverPingMs", cellSpeed.pingMs)
+                        }
+                    )
+                    put("nearbyWifi", nearbyArr)
+                }
+
+                val summaryText = buildString {
+                    append("• Wi-Fi: ${diag.wifiName}")
+                    if (diag.signalDbm != null) append(" (${diag.signalDbm} dBm · ${diag.bandLabel})")
+                    append("\n")
+                    append(
+                        if (wifiSpeed.downloadMbps != null || wifiSpeed.uploadMbps != null) {
+                            "  Wi-Fi Speed: ↓ ${wifiSpeed.downloadMbps ?: "--"} Mbps · ↑ ${wifiSpeed.uploadMbps ?: "--"} Mbps (${wifiSpeed.pingMs ?: "--"} ms)\n"
+                        } else if (!diag.wifiHasInternet) {
+                            "  Wi-Fi Speed: No internet on Wi-Fi\n"
+                        } else {
+                            "  Wi-Fi Speed: Probe skipped\n"
+                        }
+                    )
+                    append("• Mobile (${mobileRadio.networkType}): ")
+                    append(mobileRadio.signalDbm?.let { "$it dBm" } ?: "Signal N/A")
+                    if (mobileRadio.signalLevel != null) append(" (${mobileRadio.signalLevel}/4 bars)")
+                    append("\n")
+                    append(
+                        if (cellSpeed.downloadMbps != null || cellSpeed.uploadMbps != null) {
+                            "  Mobile Speed: ↓ ${cellSpeed.downloadMbps ?: "--"} Mbps · ↑ ${cellSpeed.uploadMbps ?: "--"} Mbps (${cellSpeed.pingMs ?: "--"} ms)\n"
+                        } else {
+                            "  Mobile Speed: Data idle/unavailable\n"
+                        }
+                    )
+                    append("• Nearby Wi-Fi Found (${nearby.size}):\n")
+                    if (nearby.isEmpty()) {
+                        append("  None visible (enable Location permission to include Wi-Fi scan)")
+                    } else {
+                        for (ap in nearby.take(8)) {
+                            val ch = ap.channel?.let { "Ch $it" } ?: ""
+                            append("  - ${ap.ssid} [$ch ${ap.band}] ${ap.rssiDbm} dBm\n")
+                        }
+                    }
+                }.trim()
+
+                Pair(json, summaryText)
+            }
+
+            if (!dlg.isShowing) return@launch
+            progressBar.visibility = View.GONE
+            readyPayload = resultPair.first
+            tvSummary.text = resultPair.second
+            sendBtn.isEnabled = true
         }
     }
 
@@ -1635,6 +1842,9 @@ class MainActivity : AppCompatActivity() {
             AlertDialog.Builder(this@MainActivity)
                 .setTitle(s.troubleshootTitle)
                 .setMessage(report)
+                .setNegativeButton(s.toolDiagnosticsFetcher) { _, _ ->
+                    showFieldFetcherDialog()
+                }
                 .setNeutralButton(s.toolWhatsapp) { _, _ ->
                     openWhatsAppDiagnostics()
                 }
@@ -1736,11 +1946,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startTunnelService(code: String, companyName: String) {
+    private fun startTunnelService(code: String, companyName: String, techDisplayName: String) {
         val intent = Intent(this, TunnelService::class.java).apply {
             action = TunnelService.ACTION_START
             putExtra(TunnelService.EXTRA_CODE, code)
             putExtra(TunnelService.EXTRA_COMPANY_NAME, companyName)
+            putExtra(TunnelService.EXTRA_TECH_NAME, techDisplayName)
         }
         ContextCompat.startForegroundService(this, intent)
     }

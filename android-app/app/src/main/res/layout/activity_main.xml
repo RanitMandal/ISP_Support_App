@@ -1054,6 +1054,17 @@
                         android:textStyle="bold" />
 
                     <TextView
+                        android:id="@+id/tvActiveConnectedBy"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Connected by Support"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12.5sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+
+                    <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Connected to server · Encrypted tunnel active"

@@ -1462,4 +1462,228 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
 
     phoneWs.close();
   });
+
+  it('supports flexible cross-subnet / HTTPS target-router switching, live meta_update & techDisplayName in validate', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+    await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({
+        username: 'tech_rahul',
+        displayName: 'Rahul (Field Lead)',
+        password: 'password123',
+        role: 'staff',
+        credits: 5,
+      }),
+    });
+    const rahulCookie = await loginAsStaff(ctx.baseUrl, 'tech_rahul', 'password123');
+
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: rahulCookie },
+        body: JSON.stringify({ customerName: 'Double Router Home' }),
+      })
+    ).json();
+
+    const validateRes = await fetch(`${ctx.baseUrl}/api/tunnel/validate/${created.code}`);
+    assert.equal(validateRes.status, 200);
+    const valJson = await validateRes.json();
+    assert.equal(valJson.valid, true);
+    assert.equal(valJson.techDisplayName, 'Rahul (Field Lead)');
+
+    const switchEvents = [];
+    const phoneWs = new WebSocket(
+      `${ctx.wsBaseUrl}/ws/phone?code=${created.code}&routerIp=192.168.0.1&wifi=Router2&secondaryRouters=${encodeURIComponent('192.168.1.1:443,192.168.100.1')}`
+    );
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'switch_router') switchEvents.push(msg);
+      });
+    });
+
+    const badTargetRes = await fetch(`${ctx.baseUrl}/api/sessions/${created.code}/target-router`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: rahulCookie },
+      body: JSON.stringify({ target: 'https://8.8.8.8:443' }),
+    });
+    assert.equal(badTargetRes.status, 400);
+
+    const okTargetRes = await fetch(`${ctx.baseUrl}/api/sessions/${created.code}/target-router`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: rahulCookie },
+      body: JSON.stringify({ target: 'https://192.168.100.1:8443' }),
+    });
+    assert.equal(okTargetRes.status, 200);
+    const okJson = await okTargetRes.json();
+    assert.equal(okJson.routerIp, '192.168.100.1');
+    assert.equal(okJson.routerPort, 8443);
+    assert.equal(okJson.routerScheme, 'https');
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(switchEvents.length, 1);
+    assert.equal(switchEvents[0].routerIp, '192.168.100.1');
+    assert.equal(switchEvents[0].routerPort, 8443);
+    assert.equal(switchEvents[0].routerScheme, 'https');
+
+    // Simulate customer switching phone Wi-Fi mid-session directly to secondary ONU
+    phoneWs.send(
+      JSON.stringify({
+        type: 'meta_update',
+        meta: {
+          routerIp: '192.168.1.1',
+          routerPort: 80,
+          routerScheme: 'http',
+          wifiName: 'Optical_ONU_WiFi',
+          secondaryRouters: ['192.168.0.1'],
+        },
+      })
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const sessionsAfter = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, { headers: { Cookie: rahulCookie } })
+    ).json();
+    const active = sessionsAfter.sessions.find((s) => s.code === created.code);
+    assert.equal(active.phoneMeta.routerIp, '192.168.1.1');
+    assert.equal(active.phoneMeta.routerPort, 80);
+    assert.equal(active.phoneMeta.routerScheme, 'http');
+    assert.equal(active.phoneMeta.wifiName, 'Optical_ONU_WiFi');
+
+    phoneWs.close();
+  });
+
+  it('supports rate-limited speedtest probe & tenant-isolated field Wi-Fi/mobile diagnostics reports', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+    await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({
+        username: 'isp_alpha',
+        displayName: 'Alpha Broadband',
+        companyName: 'Alpha Fiber',
+        password: 'password123',
+        role: 'admin',
+        credits: 5,
+      }),
+    });
+    await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({
+        username: 'isp_beta',
+        displayName: 'Beta Broadband',
+        companyName: 'Beta Fiber',
+        password: 'password123',
+        role: 'admin',
+        credits: 5,
+      }),
+    });
+    const alphaCookie = await loginAsStaff(ctx.baseUrl, 'isp_alpha', 'password123');
+    const betaCookie = await loginAsStaff(ctx.baseUrl, 'isp_beta', 'password123');
+
+    // 1. Speedtest probe download + upload + rate limit
+    const dlRes = await fetch(`${ctx.baseUrl}/api/speedtest-probe?bytes=65536`);
+    assert.equal(dlRes.status, 200);
+    const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+    assert.equal(dlBuf.length, 65536);
+
+    const ulRes = await fetch(`${ctx.baseUrl}/api/speedtest-probe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: Buffer.alloc(32768, 0x33),
+    });
+    assert.equal(ulRes.status, 200);
+    const ulJson = await ulRes.json();
+    assert.equal(ulJson.receivedBytes, 32768);
+
+    let gotProbe429 = false;
+    for (let i = 0; i < 28 && !gotProbe429; i++) {
+      const r = await fetch(`${ctx.baseUrl}/api/speedtest-probe?bytes=32768`);
+      if (r.status === 429) gotProbe429 = true;
+    }
+    assert.equal(gotProbe429, true);
+
+    // 2. Submit field Wi-Fi Scan + Speedtest + Mobile Signal report for isp_alpha
+    const rptRes = await fetch(`${ctx.baseUrl}/api/diagnostics-report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        customerName: 'Suman Das',
+        phone: '9876543210',
+        resellerAdmin: 'isp_alpha',
+        deviceModel: 'Vivo V30',
+        wifi: {
+          ssid: 'Alpha_5G',
+          gatewayIp: '192.168.1.1',
+          rssiDbm: -63,
+          quality: 'Good',
+          band: '5 GHz',
+          linkSpeedMbps: 866,
+          downloadMbps: 94.5,
+          uploadMbps: 88.2,
+          serverPingMs: 14,
+        },
+        mobile: {
+          networkType: '5G NR',
+          signalDbm: -88,
+          signalLevel: 4,
+          downloadMbps: 62.1,
+          uploadMbps: 18.4,
+          serverPingMs: 26,
+        },
+        nearbyWifi: [
+          { ssid: 'Alpha_5G', band: '5 GHz', channel: 149, rssiDbm: -63, frequencyMhz: 5745 },
+          { ssid: 'Neighbor_2G', band: '2.4 GHz', channel: 6, rssiDbm: -75, frequencyMhz: 2437 },
+        ],
+      }),
+    });
+    assert.equal(rptRes.status, 201);
+    const createdReport = (await rptRes.json()).report;
+    assert.ok(createdReport.id.startsWith('RPT-'));
+    assert.equal(createdReport.wifi.downloadMbps, 94.5);
+    assert.equal(createdReport.mobile.networkType, '5G NR');
+    assert.equal(createdReport.nearbyWifi.length, 2);
+
+    // 3. Tenant isolation: isp_beta cannot see or issue code on isp_alpha's report
+    const betaList = await (await fetch(`${ctx.baseUrl}/api/diagnostics-reports`, { headers: { Cookie: betaCookie } })).json();
+    assert.equal(betaList.reports.length, 0);
+    const betaCodeRes = await fetch(`${ctx.baseUrl}/api/diagnostics-reports/${createdReport.id}/create-code`, {
+      method: 'POST',
+      headers: { Cookie: betaCookie },
+    });
+    assert.equal(betaCodeRes.status, 403);
+
+    // 4. isp_alpha lists report & issues a 6-digit support code
+    const alphaList = await (await fetch(`${ctx.baseUrl}/api/diagnostics-reports`, { headers: { Cookie: alphaCookie } })).json();
+    assert.equal(alphaList.reports.length, 1);
+    const codeRes = await fetch(`${ctx.baseUrl}/api/diagnostics-reports/${createdReport.id}/create-code`, {
+      method: 'POST',
+      headers: { Cookie: alphaCookie },
+    });
+    assert.equal(codeRes.status, 201);
+    const codeJson = await codeRes.json();
+    assert.match(codeJson.session.code, /^\d{6}$/);
+    assert.equal(codeJson.report.assignedCode, codeJson.session.code);
+    assert.equal(codeJson.session.remainingCredits, 4);
+
+    // 5. Spam guard (>6 reports / 15 min -> 429)
+    let gotReport429 = false;
+    for (let i = 0; i < 8 && !gotReport429; i++) {
+      const r = await fetch(`${ctx.baseUrl}/api/diagnostics-report`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customerName: `Scan ${i}` }),
+      });
+      if (r.status === 429) gotReport429 = true;
+    }
+    assert.equal(gotReport429, true);
+  });
 });
