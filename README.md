@@ -2,7 +2,39 @@
 
 A full-stack **Remote Router Support & Customer Self-Care Platform** built for **Sundaram Broadband** and white-label partner ISPs. Technicians generate a one-time 6-digit support code from the web portal and remotely manage customer home Wi-Fi routers / ONUs **even when the customer's broadband WAN link is offline** (by automatically routing tunnel traffic over Mobile Data while keeping Wi-Fi bound to the local LAN router).
 
-**Current Release:** Customer App **v1.6.0** (`versionCode 11`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** (`Node.js` + `Express` + `ws`)
+**Current Branch (`testing`):** Beta / Field-Test **v1.6.0-test** (`versionCode 11`, `targetSdk 36`, `minSdk 24`) · Server **v1.0.0** · **Production Stable (`v1.5.0`):** [`main`](https://github.com/RanitMandal/ISP_Support_App/tree/main) / [`stable`](https://github.com/RanitMandal/ISP_Support_App/tree/stable)
+
+> **Testing Branch (`v1.6.0-test`):** This branch contains new double-router/cross-subnet ONU features, Wi-Fi scan + built-in speedtest + mobile signal fetcher, and `"Connected by <Display Name>"` UI awaiting field verification. Stable production builds remain untouched on [`main`](https://github.com/RanitMandal/ISP_Support_App/tree/main) and [`stable`](https://github.com/RanitMandal/ISP_Support_App/tree/stable).
+
+---
+
+## Beta / Testing Downloads (`v1.6.0-test` · Android `versionCode 11`)
+
+Signed release test builds & server update archive (see [`SHA256SUMS.txt`](./releases/v1.6.0-test/SHA256SUMS.txt)):
+
+| Package | Version | Size | Direct GitHub Download | SHA-256 |
+| :--- | :--- | :---: | :--- | :--- |
+| **Android Test App (APK)** | `v1.6.0-test` (`vc 11`) | `2.41 MB` | [Download APK](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) | `de495440...0715fba23` |
+| **Google Play Bundle (AAB)** | `v1.6.0-test` (`vc 11`) | `3.25 MB` | [Download AAB](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) | `d443cc36...c8f7caa1` |
+| **Relay Server Update (ZIP)** | `v1.6.0-test` (`srv 1.0.0`) | `418 KB` | [Download ZIP](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) | `2f4c8e9c...da8c3afc` |
+
+---
+
+## Screenshots — Beta `v1.6.0-test`
+
+### Customer Android App (`My Sundaram v1.6.0-test`, `versionCode 11`)
+| Home & Diagnostics | Wi-Fi Scan, Signal & Speed Fetcher | Consent (`Requested by`) | Active (`Connected by`) & Multi-Router Log |
+| :---: | :---: | :---: | :---: |
+| ![Home v1.6.0-test](./screenshots/v1.6.0-test/app-home-v1.6.0-test.png) | ![Fetcher v1.6.0-test](./screenshots/v1.6.0-test/app-fetcher-v1.6.0-test.png) | ![Consent v1.6.0-test](./screenshots/v1.6.0-test/app-consent-v1.6.0-test.png) | ![Active v1.6.0-test](./screenshots/v1.6.0-test/app-active-tunnel-v1.6.0-test.png) |
+
+### Technician Web Panel & Relay Server (`v1.6.0-test`)
+| Staff Login | Dashboard (`Custom IP[:Port]` + `https://` Switcher) |
+| :---: | :---: |
+| ![Server Login v1.6.0-test](./screenshots/v1.6.0-test/server-login-v1.6.0-test.png) | ![Server Dashboard v1.6.0-test](./screenshots/v1.6.0-test/server-dashboard-v1.6.0-test.png) |
+
+| Field Scans & Speed Reports Modal | Callback Support Queue (`Requests`) |
+| :---: | :---: |
+| ![Field Scans v1.6.0-test](./screenshots/v1.6.0-test/server-field-scans-v1.6.0-test.png) | ![Server Requests v1.6.0-test](./screenshots/v1.6.0-test/server-requests-v1.6.0-test.png) |
 
 ---
 
@@ -86,14 +118,21 @@ ISP/
 ├── README.md
 ├── .gitignore
 ├── PLAY_STORE_CHECKLIST.md
-├── play-store-assets/                 # Brand graphics & store screenshots
+├── releases/v1.6.0-test/            # Downloadable test APK, AAB, Server ZIP & SHA-256
+├── screenshots/v1.6.0-test/         # Versioned Android App & Web Panel screenshots (v1.6.0-test)
+├── play-store-assets/               # Brand graphics & store screenshots
 ├── server/
 │   ├── package.json                   # Node.js >= 18 / 20 (express, ws)
 │   ├── .env.example                   # Environment config template
+│   ├── SECURITY_HARDENING.md          # Linux UFW / iptables / kernel DDoS hardening guide
+│   ├── scripts/security-check.js      # Automated static & socket hardening self-check
 │   ├── src/
-│   │   ├── index.js                   # Express server, RBAC APIs, WS upgrade & history/CSV
+│   │   ├── index.js                   # Express server, RBAC APIs, WS upgrade, speedprobe & reports
 │   │   ├── auth.js                    # 3-tier accounts, scrypt, tokens ledger & branding
 │   │   ├── sessionStore.js            # In-memory sessions, photos & JSON history store
+│   │   ├── ticketStore.js             # Callback requests & diagnostic ticket persistence
+│   │   ├── reportStore.js             # Customer Wi-Fi scan, speedtest & mobile signal reports
+│   │   ├── backup.js                  # Daily automatic non-secret data backup
 │   │   ├── proxyHandler.js            # Lossless GB2312/latin1 HTTP proxy & URL rewriter
 │   │   ├── activityDetector.js        # Router action labeling for customer activity logs
 │   │   └── mockRouter.js              # Built-in /demo-router for safe local testing

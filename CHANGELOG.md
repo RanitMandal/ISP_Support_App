@@ -34,9 +34,16 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 
 ---
 
-## [v1.6.0] — 2026-11-28
+## [v1.6.0] — 2026-11-28 (Testing / Beta Branch)
 
-**Git Tag:** `v1.6.0` · **Android:** `v1.6.0` (`versionCode 11`) · **Server:** `v1.0.0`
+**Git Branch:** `testing` · **Tag:** `v1.6.0-test` · **Android:** `v1.6.0` (`versionCode 11`) · **Server:** `v1.0.0`
+
+**Testing / Beta Downloads:**
+- Android Signed APK: [`My-Sundaram-v1.6.0-test-vc11.apk`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) (`2,531,766` bytes)
+- Google Play Bundle AAB: [`My-Sundaram-v1.6.0-test-vc11.aab`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) (`3,409,699` bytes)
+- Relay Server Update ZIP: [`sundaram-relay-server-v1.6.0-test.zip`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) (`427,941` bytes)
+- SHA-256 Checksums: [`releases/v1.6.0-test/SHA256SUMS.txt`](./releases/v1.6.0-test/SHA256SUMS.txt)
+- Screenshots: [`screenshots/v1.6.0-test/`](./screenshots/v1.6.0-test/) (App + Server Web Panel)
 
 ### Added
 - **Double Router & Cross-Subnet ONU Support (Case 1 & Case 2):**
