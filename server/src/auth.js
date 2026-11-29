@@ -3,7 +3,10 @@ const fs = require('fs');
 const path = require('path');
 
 const SESSION_COOKIE_NAME = 'sb_staff_session';
-const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_SESSION_TIMEOUT_MINUTES = 60;
+const MIN_SESSION_TIMEOUT_MINUTES = 1;
+const MAX_SESSION_TIMEOUT_MINUTES = 1440;
+const DEFAULT_SESSION_TTL_MS = DEFAULT_SESSION_TIMEOUT_MINUTES * 60 * 1000;
 const MAX_LOGO_BYTES = 450 * 1024;
 const VALID_LOGO_DATA_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
 
@@ -51,6 +54,20 @@ function sanitizeNoticeText(raw) {
     .replace(/[\x00-\x1F\x7F<>]/g, ' ')
     .trim()
     .slice(0, 240);
+}
+
+function sanitizeSessionTimeoutMinutes(raw, fallback = DEFAULT_SESSION_TIMEOUT_MINUTES, { throwOnInvalid = false } = {}) {
+  if (raw === undefined || raw === null || raw === '') {
+    return fallback;
+  }
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n) || n < MIN_SESSION_TIMEOUT_MINUTES || n > MAX_SESSION_TIMEOUT_MINUTES) {
+    if (throwOnInvalid) {
+      throw new Error(`Session timeout must be between ${MIN_SESSION_TIMEOUT_MINUTES} and ${MAX_SESSION_TIMEOUT_MINUTES} minutes`);
+    }
+    return fallback;
+  }
+  return n;
 }
 
 class InsufficientCreditsError extends Error {
@@ -116,9 +133,12 @@ class AuthManager {
     this.usersFile = path.join(this.dataDir, 'users.json');
     this.ledgerFile = path.join(this.dataDir, 'credit_ledger.json');
     this.secretFile = path.join(this.dataDir, '.session_secret');
-    this.sessionTtlMs = options.sessionTtlMs || DEFAULT_SESSION_TTL_MS;
+    this.customSessionTtlMs = options.sessionTtlMs ? Math.max(100, Number(options.sessionTtlMs)) : null;
+    this.sessionTtlMs = this.customSessionTtlMs || DEFAULT_SESSION_TTL_MS;
     this.defaultCompanyName = options.defaultCompanyName || 'Sundaram Broadband';
     this.failedAttempts = new Map();
+    this.sessionDeadlines = new Map();
+    this.revokedSids = new Set();
     this.listeners = new Set();
 
     fs.mkdirSync(this.dataDir, { recursive: true });
@@ -185,6 +205,11 @@ class AuthManager {
               speedtestUrl: u.speedtestUrl !== undefined ? u.speedtestUrl : (role === 'super_admin' ? DEFAULT_BRANDING.speedtestUrl : ''),
               noticeBanner: u.noticeBanner || '',
               parentAdmin: u.parentAdmin || '',
+              role,
+              sessionTimeoutMinutes: sanitizeSessionTimeoutMinutes(
+                u.sessionTimeoutMinutes,
+                DEFAULT_SESSION_TIMEOUT_MINUTES
+              ),
               credits: role === 'super_admin' ? null : Math.max(0, Math.floor(Number(u.credits) || 0)),
               active: u.active !== false,
             };
@@ -215,6 +240,7 @@ class AuthManager {
         noticeBanner: '',
         parentAdmin: '',
         role: 'super_admin',
+        sessionTimeoutMinutes: DEFAULT_SESSION_TIMEOUT_MINUTES,
         credits: null,
         active: true,
         passwordHash: hashPassword(defaultPass),
@@ -378,6 +404,10 @@ class AuthManager {
       effectiveBranding: effective,
       parentAdmin: u.parentAdmin || '',
       role: u.role,
+      sessionTimeoutMinutes: sanitizeSessionTimeoutMinutes(
+        u.sessionTimeoutMinutes,
+        DEFAULT_SESSION_TIMEOUT_MINUTES
+      ),
       credits: u.role === 'super_admin' ? null : Math.max(0, Math.floor(Number(u.credits) || 0)),
       active: u.active !== false,
       createdAt: u.createdAt,
@@ -411,20 +441,82 @@ class AuthManager {
     return admin ? admin.username : '';
   }
 
-  issueSessionToken(user) {
-    const fullUser = this.users.find((u) => u.username === user.username);
+  getEffectiveSessionTtlMs(user, overrideMinutes = null) {
+    if (overrideMinutes !== undefined && overrideMinutes !== null && overrideMinutes !== '') {
+      const mins = sanitizeSessionTimeoutMinutes(overrideMinutes, DEFAULT_SESSION_TIMEOUT_MINUTES, {
+        throwOnInvalid: true,
+      });
+      return mins * 60 * 1000;
+    }
+    if (this.customSessionTtlMs) {
+      return this.customSessionTtlMs;
+    }
+    const mins = sanitizeSessionTimeoutMinutes(
+      user && user.sessionTimeoutMinutes,
+      DEFAULT_SESSION_TIMEOUT_MINUTES
+    );
+    return mins * 60 * 1000;
+  }
+
+  issueSessionWithMeta(user, overrideTtlMs = null, { sid = null, customLoginTimeout = false } = {}) {
+    const fullUser = this.users.find((u) => u.username === user.username) || user;
+    const ttlMs =
+      overrideTtlMs !== undefined && overrideTtlMs !== null && Number(overrideTtlMs) > 0
+        ? Number(overrideTtlMs)
+        : this.getEffectiveSessionTtlMs(fullUser);
+    const exp = Date.now() + ttlMs;
+    const sessionSid = sid || crypto.randomBytes(8).toString('hex');
+    if (this.sessionDeadlines.size > 5000) {
+      const now = Date.now();
+      for (const [k, v] of this.sessionDeadlines) {
+        if (now > v) this.sessionDeadlines.delete(k);
+      }
+      if (this.sessionDeadlines.size > 5000) this.sessionDeadlines.clear();
+    }
+    this.sessionDeadlines.set(sessionSid, exp);
+    this.revokedSids.delete(sessionSid);
     const payload = {
       username: user.username,
       role: user.role,
       pv: computePasswordVersion(fullUser ? fullUser.passwordHash : ''),
-      exp: Date.now() + this.sessionTtlMs,
+      sid: sessionSid,
+      ttlMs,
+      exp,
+      custom: Boolean(customLoginTimeout),
     };
     const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
     const sig = crypto.createHmac('sha256', this.secret).update(encoded).digest('base64url');
-    return `${encoded}.${sig}`;
+    return {
+      token: `${encoded}.${sig}`,
+      sid: sessionSid,
+      exp,
+      ttlMs,
+      custom: Boolean(customLoginTimeout),
+      sessionTimeoutMinutes: Math.max(1, Math.round(ttlMs / 60000)),
+    };
   }
 
-  verifySessionToken(token) {
+  issueSessionToken(user, overrideTtlMs = null) {
+    return this.issueSessionWithMeta(user, overrideTtlMs).token;
+  }
+
+  revokeSession(sid) {
+    if (!sid) return;
+    if (this.revokedSids.size > 5000) {
+      this.revokedSids.clear();
+    }
+    this.revokedSids.add(String(sid));
+    this.sessionDeadlines.delete(String(sid));
+  }
+
+  getSessionExpiry(sid, fallbackExp = 0) {
+    if (!sid) return fallbackExp;
+    const cleanSid = String(sid);
+    if (this.revokedSids.has(cleanSid)) return 0;
+    return this.sessionDeadlines.get(cleanSid) || fallbackExp;
+  }
+
+  verifySessionTokenDetailed(token) {
     if (!token || typeof token !== 'string' || token.length > 2048) return null;
     const parts = token.split('.');
     if (parts.length !== 2) return null;
@@ -442,36 +534,62 @@ class AuthManager {
       if (!payload || !payload.username || !payload.exp || Date.now() > payload.exp) {
         return null;
       }
+      if (payload.sid && this.revokedSids.has(String(payload.sid))) {
+        return null;
+      }
       const user = this.users.find((u) => u.username === payload.username);
       if (!user || user.active === false) return null;
       if (payload.pv && payload.pv !== computePasswordVersion(user.passwordHash)) {
         return null;
       }
-      return this.toPublicUser(user);
+      const ttlMs =
+        Number(payload.ttlMs) > 0 ? Number(payload.ttlMs) : this.getEffectiveSessionTtlMs(user);
+      return {
+        user: this.toPublicUser(user),
+        sid: payload.sid || null,
+        exp: Number(payload.exp),
+        ttlMs,
+        custom: Boolean(payload.custom),
+        sessionTimeoutMinutes: Math.max(1, Math.round(ttlMs / 60000)),
+      };
     } catch {
       return null;
     }
   }
 
-  getUserFromCookieHeader(cookieHeader) {
+  verifySessionToken(token) {
+    const info = this.verifySessionTokenDetailed(token);
+    return info ? info.user : null;
+  }
+
+  getAuthInfoFromCookieHeader(cookieHeader) {
     if (!cookieHeader) return null;
     const parts = String(cookieHeader).split(';');
     for (const part of parts) {
       const [k, ...rest] = part.trim().split('=');
       if (k === SESSION_COOKIE_NAME) {
-        return this.verifySessionToken(decodeURIComponent(rest.join('=')));
+        return this.verifySessionTokenDetailed(decodeURIComponent(rest.join('=')));
       }
     }
     return null;
   }
 
-  buildSessionCookie(token, { isHttps = false, wildcardDomain = '' } = {}) {
+  getUserFromCookieHeader(cookieHeader) {
+    const info = this.getAuthInfoFromCookieHeader(cookieHeader);
+    return info ? info.user : null;
+  }
+
+  buildSessionCookie(token, { isHttps = false, wildcardDomain = '', maxAgeMs = null } = {}) {
+    const effectiveMs =
+      maxAgeMs !== undefined && maxAgeMs !== null && Number(maxAgeMs) > 0
+        ? Number(maxAgeMs)
+        : this.sessionTtlMs;
     const parts = [
       `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
       'Path=/',
       'HttpOnly',
       'SameSite=Lax',
-      `Max-Age=${Math.floor(this.sessionTtlMs / 1000)}`,
+      `Max-Age=${Math.max(1, Math.ceil(effectiveMs / 1000))}`,
     ];
     if (isHttps) parts.push('Secure');
     if (wildcardDomain) parts.push(`Domain=.${wildcardDomain}`);
@@ -504,7 +622,17 @@ class AuthManager {
   }
 
   createUser(
-    { username, password, role = 'staff', displayName = '', companyName = '', logoDataUrl = '', credits = 0, parentAdmin = '' },
+    {
+      username,
+      password,
+      role = 'staff',
+      displayName = '',
+      companyName = '',
+      logoDataUrl = '',
+      credits = 0,
+      parentAdmin = '',
+      sessionTimeoutMinutes,
+    },
     actingUser
   ) {
     const cleanUser = String(username || '').trim().toLowerCase();
@@ -554,6 +682,11 @@ class AuthManager {
     const safeLogo = actingUser.role === 'super_admin' ? sanitizeLogoDataUrl(logoDataUrl) : '';
     const cleanCompany =
       actingUser.role === 'super_admin' ? String(companyName || '').trim() : '';
+    const timeoutMinutes = sanitizeSessionTimeoutMinutes(
+      sessionTimeoutMinutes,
+      DEFAULT_SESSION_TIMEOUT_MINUTES,
+      { throwOnInvalid: sessionTimeoutMinutes !== undefined && sessionTimeoutMinutes !== '' }
+    );
 
     const user = {
       username: cleanUser,
@@ -562,6 +695,7 @@ class AuthManager {
       logoDataUrl: safeLogo,
       parentAdmin: ownerAdmin,
       role: targetRole,
+      sessionTimeoutMinutes: timeoutMinutes,
       credits: initialCredits,
       active: true,
       passwordHash: hashPassword(password),
@@ -735,6 +869,14 @@ class AuthManager {
       target.displayName = updates.displayName.trim();
     }
 
+    if (updates.sessionTimeoutMinutes !== undefined) {
+      target.sessionTimeoutMinutes = sanitizeSessionTimeoutMinutes(
+        updates.sessionTimeoutMinutes,
+        DEFAULT_SESSION_TIMEOUT_MINUTES,
+        { throwOnInvalid: true }
+      );
+    }
+
     if (isSuper) {
       if (typeof updates.companyName === 'string') {
         target.companyName = sanitizeNoticeText(updates.companyName).slice(0, 64);
@@ -784,6 +926,20 @@ class AuthManager {
     const user = this.users.find((u) => u.username === actingUser.username);
     if (!user) throw new Error('User not found');
     user.noticeBanner = sanitizeNoticeText(noticeText);
+    this.saveUsers();
+    this.emitChange();
+    return this.toPublicUser(user);
+  }
+
+  updateOwnSessionTimeout(username, minutes) {
+    const clean = String(username || '').trim().toLowerCase();
+    const user = this.users.find((u) => u.username === clean && u.active !== false);
+    if (!user) throw new Error('User not found');
+    user.sessionTimeoutMinutes = sanitizeSessionTimeoutMinutes(
+      minutes,
+      DEFAULT_SESSION_TIMEOUT_MINUTES,
+      { throwOnInvalid: true }
+    );
     this.saveUsers();
     this.emitChange();
     return this.toPublicUser(user);
@@ -868,4 +1024,11 @@ class AuthManager {
   }
 }
 
-module.exports = { AuthManager, InsufficientCreditsError, SESSION_COOKIE_NAME, sanitizeHttpsUrl };
+module.exports = {
+  AuthManager,
+  DEFAULT_SESSION_TIMEOUT_MINUTES,
+  InsufficientCreditsError,
+  SESSION_COOKIE_NAME,
+  sanitizeHttpsUrl,
+  sanitizeSessionTimeoutMinutes,
+};

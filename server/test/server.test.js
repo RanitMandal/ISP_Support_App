@@ -1838,4 +1838,239 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
 
     phoneWs.close();
   });
+
+  it('uses opaque rx-* router URLs (hiding 6-digit codes), normalizes double prefixes, sniffs HTML & sets no-store headers', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+        body: JSON.stringify({ customerName: 'TP-Link Opaque' }),
+      })
+    ).json();
+
+    assert.match(created.slug, /^rx-[a-f0-9]{16}$/);
+    assert.ok(created.routerUrl.endsWith(`/r/${created.slug}/`));
+    assert.ok(!created.routerUrl.includes(created.code));
+
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}&routerIp=192.168.0.1`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'http_request') {
+          if (msg.path === '/cgi?1&5') {
+            const html = `<html><head><title>TL-WR840N</title></head><script>var p="/cgi?1&5";</script></html>`;
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: {},
+                bodyBase64: Buffer.from(html).toString('base64'),
+              })
+            );
+          } else if (msg.path === '/api/info') {
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                bodyBase64: Buffer.from(JSON.stringify({ ok: true, model: 'WR840N' })).toString('base64'),
+              })
+            );
+          } else if (msg.path === '/go-https') {
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 302,
+                headers: { location: 'http://mwlogin.net/login.htm' },
+                bodyBase64: '',
+              })
+            );
+          } else {
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'text/html' },
+                bodyBase64: Buffer.from('<html><frameset><frame src="/cgi?1&5"></frameset></html>').toString('base64'),
+              })
+            );
+          }
+        }
+      });
+    });
+
+    // Opaque slug URL preserves slug cookie and frameset <head> shim without exposing 6-digit code
+    const rootRes = await fetch(`${ctx.baseUrl}/r/${created.slug}/`, { headers: { Cookie: superCookie } });
+    assert.equal(rootRes.status, 200);
+    assert.match(rootRes.headers.get('cache-control') || '', /no-store/);
+    const setCookies = rootRes.headers.getSetCookie
+      ? rootRes.headers.getSetCookie()
+      : [rootRes.headers.get('set-cookie')];
+    const activeCookie = setCookies.find((c) => c && c.startsWith('sb_active_code='));
+    assert.ok(activeCookie && activeCookie.includes(`sb_active_code=${created.slug}`));
+    const framesetHtml = await rootRes.text();
+    assert.ok(framesetHtml.includes('<head><script data-sb-shim="1">'));
+    assert.ok(framesetHtml.includes(`src="/r/${created.slug}/cgi?1&5"`));
+
+    // Double-prefixed path & missing Content-Type HTML sniffing + /cgi rewriting
+    const dupRes = await fetch(`${ctx.baseUrl}/r/${created.slug}/r/${created.slug}/cgi?1&5`, {
+      headers: { Cookie: superCookie },
+    });
+    assert.equal(dupRes.status, 200);
+    assert.ok((dupRes.headers.get('content-type') || '').includes('text/html'));
+    const dupHtml = await dupRes.text();
+    assert.ok(dupHtml.includes(`"/r/${created.slug}/cgi?1&5"`));
+
+    // Fallback /api/info removes panel CSP / X-Frame-Options headers before sending router JSON
+    const fallbackApi = await fetch(`${ctx.baseUrl}/api/info`, {
+      headers: { Cookie: superCookie, Referer: `${ctx.baseUrl}/r/${created.slug}/` },
+    });
+    assert.equal(fallbackApi.status, 200);
+    assert.equal(fallbackApi.headers.get('x-frame-options'), null);
+    assert.equal((await fallbackApi.json()).model, 'WR840N');
+
+    // X-Forwarded-Proto: https preserves https scheme in rewritten Location header
+    const httpsRedir = await fetch(`${ctx.baseUrl}/r/${created.slug}/go-https`, {
+      headers: { Cookie: superCookie, 'X-Forwarded-Proto': 'https' },
+      redirect: 'manual',
+    });
+    assert.equal(httpsRedir.status, 302);
+    assert.ok((httpsRedir.headers.get('location') || '').startsWith(`https://`));
+    assert.ok((httpsRedir.headers.get('location') || '').endsWith(`/r/${created.slug}/login.htm`));
+
+    phoneWs.close();
+  });
+
+  it('enforces configurable admin & user portal auto-logout timer, keepalive, logout revocation, and WS expiry', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+
+    // 1. Admin creates staff account with custom sessionTimeoutMinutes = 15
+    const createRes = await fetch(`${ctx.baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({
+        username: 'tech_timer',
+        password: 'password123',
+        role: 'staff',
+        credits: 2,
+        sessionTimeoutMinutes: 15,
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdUser = (await createRes.json()).user;
+    assert.equal(createdUser.sessionTimeoutMinutes, 15);
+
+    // 2. Admin updates tech_timer timeout to 30 minutes
+    const adminPatch = await fetch(`${ctx.baseUrl}/api/users/tech_timer`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+      body: JSON.stringify({ sessionTimeoutMinutes: 30 }),
+    });
+    assert.equal(adminPatch.status, 200);
+    assert.equal((await adminPatch.json()).user.sessionTimeoutMinutes, 30);
+
+    // 3. User logs in & updates own timeout to 45 minutes; invalid timeout rejected
+    const loginRes = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'tech_timer', password: 'password123' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginBody = await loginRes.json();
+    assert.equal(loginBody.sessionTimeoutMinutes, 30);
+    const techCookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+
+    const badTimeoutRes = await fetch(`${ctx.baseUrl}/api/auth/session-timeout`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: techCookie },
+      body: JSON.stringify({ sessionTimeoutMinutes: 2000 }),
+    });
+    assert.equal(badTimeoutRes.status, 400);
+
+    const selfUpdateRes = await fetch(`${ctx.baseUrl}/api/auth/session-timeout`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: techCookie },
+      body: JSON.stringify({ sessionTimeoutMinutes: 45 }),
+    });
+    assert.equal(selfUpdateRes.status, 200);
+    const selfData = await selfUpdateRes.json();
+    assert.equal(selfData.user.sessionTimeoutMinutes, 45);
+    const updatedCookie = (selfUpdateRes.headers.get('set-cookie') || '').split(';')[0];
+
+    const meRes = await fetch(`${ctx.baseUrl}/api/auth/me`, { headers: { Cookie: updatedCookie } });
+    assert.equal(meRes.status, 200);
+    assert.equal((await meRes.json()).sessionTimeoutMinutes, 45);
+
+    // 4. Logout revokes session sid immediately (cannot reuse old cookie)
+    await fetch(`${ctx.baseUrl}/api/auth/logout`, { method: 'POST', headers: { Cookie: updatedCookie } });
+    const afterLogoutMe = await fetch(`${ctx.baseUrl}/api/auth/me`, { headers: { Cookie: updatedCookie } });
+    assert.equal(afterLogoutMe.status, 401);
+
+    // 5. Short-TTL server verifies idle expiry auto-logs out HTTP & closes /ws/panel with 4001
+    const shortDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-short-ttl-'));
+    const shortAuth = new AuthManager({
+      dataDir: shortDataDir,
+      defaultAdminUser: 'admin',
+      defaultAdminPass: 'sundaram@2026',
+      sessionTtlMs: 250,
+    });
+    const shortApp = createAppServer({ auth: shortAuth, dataDir: shortDataDir, enableDailyBackup: false });
+    await new Promise((r) => shortApp.server.listen(0, '127.0.0.1', r));
+    const shortPort = shortApp.server.address().port;
+    const shortBaseUrl = `http://127.0.0.1:${shortPort}`;
+    const shortWsUrl = `ws://127.0.0.1:${shortPort}`;
+
+    try {
+      const shortCookie = await loginAsStaff(shortBaseUrl, 'admin', 'sundaram@2026');
+      const wsClosePromise = new Promise((resolve) => {
+        const panelWs = new WebSocket(`${shortWsUrl}/ws/panel`, {
+          headers: { Cookie: shortCookie },
+        });
+        const events = [];
+        panelWs.on('message', (raw) => {
+          events.push(JSON.parse(raw.toString()).type);
+        });
+        panelWs.on('close', (code) => {
+          resolve({ code, events });
+        });
+      });
+
+      const keepRes = await fetch(`${shortBaseUrl}/api/auth/keepalive`, {
+        method: 'POST',
+        headers: { Cookie: shortCookie },
+      });
+      assert.equal(keepRes.status, 200);
+      const refreshedCookie = (keepRes.headers.get('set-cookie') || '').split(';')[0];
+
+      // Let 250ms TTL elapse without refreshing
+      await new Promise((r) => setTimeout(r, 340));
+      const expiredMe = await fetch(`${shortBaseUrl}/api/auth/me`, {
+        headers: { Cookie: refreshedCookie },
+      });
+      assert.equal(expiredMe.status, 401);
+
+      const wsClosed = await wsClosePromise;
+      assert.equal(wsClosed.code, 4001);
+      assert.ok(wsClosed.events.includes('session_expired'));
+    } finally {
+      await new Promise((resolve) => {
+        shortApp.wss.clients.forEach((c) => c.close());
+        shortApp.wss.close(() => {
+          shortApp.store.stop();
+          shortApp.server.close(resolve);
+        });
+      });
+      fs.rmSync(shortDataDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -898,3 +898,38 @@ input, select {
   font-size: 11px;
   font-weight: 500;
 }
+
+.session-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 7px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+.session-pill:hover {
+  background: #e2e8f0;
+}
+.session-pill.warning {
+  background: var(--amber-bg);
+  color: #92400e;
+  border-color: #fde68a;
+}
+
+.section-box {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 12px;
+}
+
+.modal-sep {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 14px 0;
+}

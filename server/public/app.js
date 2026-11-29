@@ -11,6 +11,11 @@ const state = {
   soundEnabled: localStorage.getItem('sb_sound') !== '0',
   knownConnectedCodes: new Set(),
   firstSnapshotLoaded: false,
+  sessionExpiresAt: 0,
+  sessionTimeoutMinutes: 60,
+  lastActivityAt: Date.now(),
+  timeoutWarnedForExpiry: 0,
+  autoLogoutTriggered: false,
 };
 
 const el = {
@@ -44,6 +49,10 @@ const el = {
   logModalTitle: document.getElementById('logModalTitle'),
   logModalBody: document.getElementById('logModalBody'),
   accountModal: document.getElementById('accountModal'),
+  sessionTimerBadge: document.getElementById('sessionTimerBadge'),
+  sessionTimeoutForm: document.getElementById('sessionTimeoutForm'),
+  sessionTimeoutError: document.getElementById('sessionTimeoutError'),
+  ownSessionTimeout: document.getElementById('ownSessionTimeout'),
   changePasswordForm: document.getElementById('changePasswordForm'),
   passwordError: document.getElementById('passwordError'),
   usersModal: document.getElementById('usersModal'),
@@ -56,6 +65,13 @@ const el = {
   newUserRole: document.getElementById('newUserRole'),
   newParentAdmin: document.getElementById('newParentAdmin'),
   newUserCredits: document.getElementById('newUserCredits'),
+  newUserSessionTimeout: document.getElementById('newUserSessionTimeout'),
+  userTimeoutModal: document.getElementById('userTimeoutModal'),
+  userTimeoutTitle: document.getElementById('userTimeoutTitle'),
+  userTimeoutError: document.getElementById('userTimeoutError'),
+  userTimeoutForm: document.getElementById('userTimeoutForm'),
+  userTimeoutUsername: document.getElementById('userTimeoutUsername'),
+  userTimeoutMinutes: document.getElementById('userTimeoutMinutes'),
   rechargeModal: document.getElementById('rechargeModal'),
   rechargeTitle: document.getElementById('rechargeTitle'),
   rechargeSubNote: document.getElementById('rechargeSubNote'),
@@ -133,7 +149,7 @@ function buildRouterUrl(session) {
   if (state.wildcardDomain) {
     return `${window.location.protocol}//${session.slug}.${state.wildcardDomain}/`;
   }
-  return `${window.location.origin}/r/${session.code}/`;
+  return `${window.location.origin}/r/${session.slug || session.code}/`;
 }
 
 function showToast(msg) {
@@ -319,7 +335,7 @@ function render() {
               ${photoBtn}
               ${extendBtn}
               <button class="btn btn-ghost btn-sm" onclick="openLogModal('${s.code}')">Activity</button>
-              <a class="btn btn-primary btn-sm" href="${routerUrl}" target="_blank" rel="noopener">Open router</a>
+              <a class="btn btn-primary btn-sm" href="${routerUrl}" target="_blank" rel="noopener" title="TLS Encrypted (HTTPS/WSS) · Opaque Private URL">&#128274; Open router</a>
               <button class="btn btn-danger-outline btn-sm" onclick="endSession('${s.code}')">End</button>
             </div>
           </div>
@@ -550,6 +566,10 @@ function connectPanelSocket() {
   ws.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data);
+      if (data.type === 'session_expired') {
+        performAutoLogout();
+        return;
+      }
       if (data.type === 'snapshot') {
         const nextSessions = data.sessions || [];
         const connectedNow = nextSessions.filter((s) => s.status === 'connected');
@@ -585,12 +605,89 @@ function connectPanelSocket() {
     }
   };
 
-  ws.onclose = () => {
+  ws.onclose = (event) => {
+    if (event && event.code === 4001) {
+      performAutoLogout();
+      return;
+    }
     el.serverBadge.querySelector('.dot').className = 'dot offline';
     el.serverBadgeText.textContent = 'Reconnecting...';
     setTimeout(connectPanelSocket, 2500);
   };
 }
+
+function formatLongTimer(seconds) {
+  const s = Math.max(0, Number(seconds || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+async function performAutoLogout() {
+  if (state.autoLogoutTriggered) return;
+  state.autoLogoutTriggered = true;
+  try {
+    await fetch('/api/auth/logout', { method: 'POST' });
+  } catch {
+    // Ignore logout errors during expiry transition
+  }
+  window.location.replace('/panel/login.html?reason=timeout');
+}
+
+function renderSessionCountdown() {
+  if (!el.sessionTimerBadge || !state.sessionExpiresAt) return;
+  const secsLeft = Math.max(0, Math.floor((state.sessionExpiresAt - Date.now()) / 1000));
+  el.sessionTimerBadge.textContent = `Session: ${formatLongTimer(secsLeft)}`;
+  if (secsLeft <= 60) {
+    el.sessionTimerBadge.classList.add('warning');
+    if (secsLeft > 0 && state.timeoutWarnedForExpiry !== state.sessionExpiresAt) {
+      state.timeoutWarnedForExpiry = state.sessionExpiresAt;
+      showToast('Auto-logout in under 1 min due to inactivity');
+    }
+  } else {
+    el.sessionTimerBadge.classList.remove('warning');
+  }
+  if (secsLeft <= 0) {
+    performAutoLogout();
+  }
+}
+
+['pointerdown', 'keydown', 'click', 'scroll'].forEach((evtName) => {
+  window.addEventListener(
+    evtName,
+    () => {
+      state.lastActivityAt = Date.now();
+    },
+    { passive: true }
+  );
+});
+
+setInterval(async () => {
+  if (!state.user || state.autoLogoutTriggered || !state.sessionExpiresAt) return;
+  if (Date.now() - state.lastActivityAt > 45000) return;
+  if (Date.now() >= state.sessionExpiresAt) return;
+  try {
+    const res = await fetch('/api/auth/keepalive', { method: 'POST' });
+    if (res.status === 401) {
+      performAutoLogout();
+      return;
+    }
+    const data = await res.json();
+    if (res.ok && data.sessionExpiresAt) {
+      state.sessionExpiresAt = data.sessionExpiresAt;
+      if (data.sessionTimeoutMinutes) {
+        state.sessionTimeoutMinutes = data.sessionTimeoutMinutes;
+      }
+      renderSessionCountdown();
+    }
+  } catch {
+    // Ignore transient network errors during keepalive
+  }
+}, 25000);
 
 setInterval(() => {
   document.querySelectorAll('.timer-badge[data-expires]').forEach((node) => {
@@ -598,6 +695,7 @@ setInterval(() => {
     const secs = Math.max(0, Math.floor((expires - Date.now()) / 1000));
     node.textContent = formatTimer(secs);
   });
+  renderSessionCountdown();
 }, 1000);
 
 window.copyCode = async (code) => {
@@ -795,6 +893,22 @@ window.openPhotoModal = (code) => {
   el.photoModal.classList.remove('hidden');
 };
 
+window.setOwnSessionTimeoutPreset = (mins) => {
+  if (el.ownSessionTimeout) el.ownSessionTimeout.value = String(mins);
+};
+
+window.setManagedTimeoutPreset = (mins) => {
+  if (el.userTimeoutMinutes) el.userTimeoutMinutes.value = String(mins);
+};
+
+window.openUserTimeoutModal = (username, currentMinutes) => {
+  el.userTimeoutError.classList.add('hidden');
+  el.userTimeoutUsername.value = username;
+  el.userTimeoutTitle.textContent = `Auto-Logout Timer — @${username}`;
+  el.userTimeoutMinutes.value = String(Number(currentMinutes || 60));
+  el.userTimeoutModal.classList.remove('hidden');
+};
+
 window.openBrandingModal = (username) => {
   const target = state.usersCache.find((u) => u.username === username);
   if (!target) return;
@@ -930,6 +1044,7 @@ async function loadUsersList() {
         : '';
       const parentInfo = u.parentAdmin ? ` · under @${escapeHtml(u.parentAdmin)}` : '';
       const companyTag = u.effectiveCompanyName ? ` · ${escapeHtml(u.effectiveCompanyName)}` : '';
+      const timeoutMin = Number(u.sessionTimeoutMinutes || 60);
 
       return `
         <div class="user-row">
@@ -938,6 +1053,7 @@ async function loadUsersList() {
             <span class="hint">(@${escapeHtml(u.username)}${companyTag}${parentInfo})</span>
             <span class="pill ${roleClass}">${escapeHtml(roleLabel(u.role))}</span>
             <span class="pill ${u.credits === 0 ? 'ended' : 'connected'}">${escapeHtml(tokenText)}</span>
+            <span class="pill ended" title="Portal Auto-Logout Timeout">Logout: ${timeoutMin}m</span>
             ${activeBadge}
           </div>
           <div class="user-row-actions">
@@ -946,6 +1062,7 @@ async function loadUsersList() {
                 ? `<button class="btn btn-primary btn-sm" onclick="openRechargeModal('${escapeHtml(u.username)}', '${escapeHtml(u.displayName || u.username)}', ${Number(u.credits || 0)})">Tokens +/-</button>`
                 : ''
             }
+            <button class="btn btn-ghost btn-sm" onclick="openUserTimeoutModal('${escapeHtml(u.username)}', ${timeoutMin})">Session Timer</button>
             ${
               isSuper
                 ? `<button class="btn btn-ghost btn-sm" onclick="openBrandingModal('${escapeHtml(u.username)}')">Logo &amp; Name</button>`
@@ -1048,12 +1165,23 @@ document.getElementById('btnCloseModal').onclick = () => el.createModal.classLis
 document.getElementById('btnCancelModal').onclick = () => el.createModal.classList.add('hidden');
 document.getElementById('btnCloseLogModal').onclick = () => el.logModal.classList.add('hidden');
 
-document.getElementById('btnAccountMenu').onclick = () => {
+function openOwnAccountModal() {
   el.passwordError.classList.add('hidden');
+  el.sessionTimeoutError.classList.add('hidden');
+  const currentMin =
+    (state.user && state.user.sessionTimeoutMinutes) || state.sessionTimeoutMinutes || 60;
+  if (el.ownSessionTimeout) el.ownSessionTimeout.value = String(currentMin);
   el.accountModal.classList.remove('hidden');
-};
+}
+
+document.getElementById('btnAccountMenu').onclick = openOwnAccountModal;
+if (el.sessionTimerBadge) {
+  el.sessionTimerBadge.onclick = openOwnAccountModal;
+}
 document.getElementById('btnCloseAccountModal').onclick = () => el.accountModal.classList.add('hidden');
 document.getElementById('btnCancelAccountModal').onclick = () => el.accountModal.classList.add('hidden');
+document.getElementById('btnCloseUserTimeoutModal').onclick = () => el.userTimeoutModal.classList.add('hidden');
+document.getElementById('btnCancelUserTimeoutModal').onclick = () => el.userTimeoutModal.classList.add('hidden');
 
 el.btnManageUsers.onclick = () => {
   el.usersError.classList.add('hidden');
@@ -1197,6 +1325,30 @@ el.createSessionForm.onsubmit = async (e) => {
   showToast(`Generated code: ${formatCode(data.code)}`);
 };
 
+el.sessionTimeoutForm.onsubmit = async (e) => {
+  e.preventDefault();
+  el.sessionTimeoutError.classList.add('hidden');
+  const minutes = Number(el.ownSessionTimeout.value);
+  const res = await apiFetch('/api/auth/session-timeout', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionTimeoutMinutes: minutes }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    el.sessionTimeoutError.textContent = data.error || 'Failed to update auto-logout timer';
+    el.sessionTimeoutError.classList.remove('hidden');
+    return;
+  }
+  if (data.user) state.user = data.user;
+  if (data.sessionExpiresAt) state.sessionExpiresAt = data.sessionExpiresAt;
+  if (data.sessionTimeoutMinutes) state.sessionTimeoutMinutes = data.sessionTimeoutMinutes;
+  state.lastActivityAt = Date.now();
+  renderSessionCountdown();
+  el.accountModal.classList.add('hidden');
+  showToast(`Auto-logout timer updated to ${state.sessionTimeoutMinutes} minutes`);
+};
+
 el.changePasswordForm.onsubmit = async (e) => {
   e.preventDefault();
   el.passwordError.classList.add('hidden');
@@ -1233,6 +1385,7 @@ el.createUserForm.onsubmit = async (e) => {
       role: el.newUserRole.value,
       parentAdmin: el.newParentAdmin.value,
       credits: Number(el.newUserCredits.value || 0),
+      sessionTimeoutMinutes: Number((el.newUserSessionTimeout && el.newUserSessionTimeout.value) || 60),
     }),
   });
   const data = await res.json();
@@ -1243,7 +1396,29 @@ el.createUserForm.onsubmit = async (e) => {
   }
   el.createUserForm.reset();
   el.newUserCredits.value = '10';
+  if (el.newUserSessionTimeout) el.newUserSessionTimeout.value = '60';
   showToast(`Created @${data.user.username}`);
+  loadUsersList();
+};
+
+el.userTimeoutForm.onsubmit = async (e) => {
+  e.preventDefault();
+  el.userTimeoutError.classList.add('hidden');
+  const username = el.userTimeoutUsername.value;
+  const minutes = Number(el.userTimeoutMinutes.value);
+  const res = await apiFetch(`/api/users/${encodeURIComponent(username)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionTimeoutMinutes: minutes }),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    el.userTimeoutError.textContent = data.error || 'Failed to update timer';
+    el.userTimeoutError.classList.remove('hidden');
+    return;
+  }
+  el.userTimeoutModal.classList.add('hidden');
+  showToast(`@${username}: auto-logout set to ${minutes}m`);
   loadUsersList();
 };
 
@@ -1332,7 +1507,15 @@ async function init() {
     const res = await apiFetch('/api/auth/me');
     const data = await res.json();
     state.user = data.user;
+    if (data.sessionExpiresAt) state.sessionExpiresAt = data.sessionExpiresAt;
+    if (data.sessionTimeoutMinutes) {
+      state.sessionTimeoutMinutes = data.sessionTimeoutMinutes;
+    } else if (state.user && state.user.sessionTimeoutMinutes) {
+      state.sessionTimeoutMinutes = state.user.sessionTimeoutMinutes;
+    }
+    state.lastActivityAt = Date.now();
     renderUserHeader();
+    renderSessionCountdown();
     connectPanelSocket();
   } catch {
     // Redirected to login

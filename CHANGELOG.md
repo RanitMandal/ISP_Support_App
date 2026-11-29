@@ -39,9 +39,9 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 **Git Branch:** `testing` · **Tag:** `v1.6.0-test` · **Android:** `v1.6.0` (`versionCode 11`) · **Server:** `v1.0.0`
 
 **Testing / Beta Downloads:**
-- Android Signed APK: [`My-Sundaram-v1.6.0-test-vc11.apk`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) (`2,532,114` bytes)
-- Google Play Bundle AAB: [`My-Sundaram-v1.6.0-test-vc11.aab`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) (`3,410,419` bytes)
-- Relay Server Update ZIP: [`sundaram-relay-server-v1.6.0-test.zip`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) (`431,098` bytes)
+- Android Signed APK: [`My-Sundaram-v1.6.0-test-vc11.apk`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) (`2,532,922` bytes)
+- Google Play Bundle AAB: [`My-Sundaram-v1.6.0-test-vc11.aab`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) (`3,412,087` bytes)
+- Relay Server Update ZIP: [`sundaram-relay-server-v1.6.0-test.zip`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) (`435,343` bytes)
 - SHA-256 Checksums: [`releases/v1.6.0-test/SHA256SUMS.txt`](./releases/v1.6.0-test/SHA256SUMS.txt)
 - Screenshots: [`screenshots/v1.6.0-test/`](./screenshots/v1.6.0-test/) (App + Server Web Panel)
 
@@ -56,6 +56,9 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
   - Added rate-limited relay speedtest endpoint (`GET`/`POST /api/speedtest-probe`, `<= 2 MB`, `25 req / 5 min / IP`) and persistent report store [`server/src/reportStore.js`](./server/src/reportStore.js) (`data/diagnostics_reports.json`, synced to daily [`server/src/backup.js`](./server/src/backup.js)) plus **Field Scans (`N`)** panel modal (`#btnReports`, `#reportsModal`) with tenant-isolated 1-click `Issue Code`.
 - **Technician Display Name on Customer App (`Connected by "<Admin Portal Display Name>"`):**
   - Updated `GET /api/tunnel/validate/:code` in [`server/src/index.js`](./server/src/index.js) to return `techDisplayName`, rendered on the Consent bottom sheet (`#tvConsentTechName`) and active session card (`#tvActiveConnectedBy`) across `EN` / `বাং` / `हिं` in [`AppStrings.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/AppStrings.kt).
+- **Opaque Encrypted Router Launch URLs (`/r/rx-.../`) & Configurable Portal Auto-Logout Session Timeout:**
+  - Expanded [`server/src/sessionStore.js`](./server/src/sessionStore.js) `slug` to 64-bit random hex (`rx-<16-hex>`), and updated `buildRouterUrl()`, `/r/:code/*`, and `resolveFallbackSession()` in [`server/src/index.js`](./server/src/index.js) + [`server/public/app.js`](./server/public/app.js) so opening routers uses opaque `/r/rx-.../` URLs (hiding 6-digit support codes from URL bar/bookmarks) while retaining `/r/<code>/` compatibility.
+  - Added per-user portal inactivity auto-logout (`sessionTimeoutMinutes`, `1–1440` min) in [`server/src/auth.js`](./server/src/auth.js) configurable by BOTH Admins (`Users & Tokens` create/edit `Session Timer` modal) and individual Users (`Account & Auto-Logout Timer` modal -> `PATCH /api/auth/session-timeout` or optional selector on [`login.html`](./server/public/login.html)), with live topbar countdown pill, sliding `POST /api/auth/keepalive` on active input, strict server-side `sid` revocation on `/api/auth/logout`, and `/ws/panel` `4001` expiry enforcement.
 - **Automated Static & Runtime Security Self-Check & VPS Hardening Guide:**
   - Added [`server/scripts/security-check.js`](./server/scripts/security-check.js) (`npm run security-check`) and [`server/SECURITY_HARDENING.md`](./server/SECURITY_HARDENING.md), plus expanded proxy path traversal, CRLF stripping, URL userinfo phishing, socket timeout, JSON zero-stack-leak, and invalid WebSocket upgrade tests.
 
@@ -70,7 +73,8 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
   - Upgraded injected `__sbClientShim` to rewrite `ROUTER_DEFAULT_HOSTS_RE`, `outerHTML`, `data-url`/`data-href`, and CSS `url(/...)` in `rewriteHtmlFragment()`, using `routerScheme`/`routerPort` for upstream `Origin`/`Referer` headers, and added `Mercusys` to `detectRouterVendor()`.
   - Updated `app.get('/')` with `resolveFallbackSession()` in [`server/src/index.js`](./server/src/index.js) to pass `GET /` to fallback router proxying whenever an active session context exists (`Referer: .../r/<code>` or `sb_active_code` cookie).
   - Restricted `"Opened your router's admin page"` on `/` / `index.html` / `index.htm` in [`server/src/activityDetector.js`](./server/src/activityDetector.js) to `GET` requests so `POST /?code=...` Mercusys API traffic does not spam the activity log.
-  - Configured `wifiClient` in `TunnelService.buildWifiClientForTarget()` ([`TunnelService.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/TunnelService.kt)) with `ConnectionPool(0, 1, TimeUnit.MILLISECONDS)`, `Dispatcher` (`maxRequests = 32`, `maxRequestsPerHost = 4`), `readTimeout = 18s`, and forced `Connection: close` in `forwardHttpToRouter()` so single-threaded embedded router `httpd` servers do not stall on reused sockets.
+  - Configured `wifiClient` in `TunnelService.buildWifiClientForTarget()` ([`TunnelService.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/TunnelService.kt)) with `ConnectionPool(0, 1, TimeUnit.MILLISECONDS)`, `Dispatcher` (`maxRequests = 16`, `maxRequestsPerHost = 1`), `readTimeout = 18s`, `Connection: close`, `@` path allowance (`@2x` retina assets) with strict `username`/`password` emptiness verification, and automatic retry (`<= 3` attempts, `120ms` backoff on idempotent calls) so single-threaded embedded TP-Link / Mercusys `httpd` servers never drop parallel assets.
+  - Hardened [`server/src/proxyHandler.js`](./server/src/proxyHandler.js) & [`server/src/index.js`](./server/src/index.js) with `<head>` wrapping before bare `<frameset>` tags, HTML body sniffing on extensionless endpoints (`/` / `/cgi`), `/cgi?...` & TP-Link asset rewriting, double-prefix deduplication (`/r/<id>/r/<id>/...`), `<meta name="referrer">` stripping, panel CSP/`X-Frame-Options` header cleanup on fallback routes, `X-Forwarded-Proto`/`cf-visitor` HTTPS scheme detection, and `Cache-Control: no-store, no-cache, must-revalidate` against Cloudflare asset caching.
 
 ### Upgraded
 - Bumped Android app to **`v1.6.0` (`versionCode 11`)** in [`android-app/app/build.gradle.kts`](./android-app/app/build.gradle.kts).
@@ -79,8 +83,8 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 - Custom self-signed TLS trust for LAN HTTPS routers (`https://192.168.x.x`) in `TunnelService.buildWifiClientForTarget()` is strictly restricted to the Wi-Fi socket factory, explicit `expectedHost` hostname match, and `NetworkUtils.isPrivateLanIp()` verification; relay server communication via `EndpointVault` continues enforcing system certificate validation and DoH isolation.
 
 ### Verified
-- `server`: `npm test` (`17/17` passing integration & security tests, including Mercusys `AC12G` & TP-Link SPA/frameset regression suite) + `npm run security-check` (`SECURITY_CHECK_OK`).
-- `android-app`: `:app:testDebugUnitTest` (`7/7` passing unit tests in `SecurityAndNetworkTest`), `:app:bundleRelease`, and `:app:assembleRelease`.
+- `server`: `npm test` (`19/19` passing integration & security tests, covering Mercusys `AC12G`, TP-Link SPA/frameset, opaque `rx-*` URLs, and admin/user configurable session auto-logout) + `npm run security-check` (`SECURITY_CHECK_OK`).
+- `android-app`: `:app:testDebugUnitTest` (`7/7` passing unit tests in `SecurityAndNetworkTest`), `:app:lintVitalRelease`, `:app:minifyReleaseWithR8`, `:app:bundleRelease`, and `:app:assembleRelease`.
 
 ---
 

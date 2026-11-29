@@ -9,7 +9,12 @@ const { SessionStore, isPrivateLanIpv4 } = require('./sessionStore');
 const { TicketStore } = require('./ticketStore');
 const { ReportStore } = require('./reportStore');
 const { runDailyBackup } = require('./backup');
-const { extractSubdomainSessionId, forwardHttpToPhone } = require('./proxyHandler');
+const {
+  extractSubdomainSessionId,
+  forwardHttpToPhone,
+  isRequestHttps,
+  stripDuplicateProxyPrefix,
+} = require('./proxyHandler');
 const { createMockRouterApp } = require('./mockRouter');
 
 function getLanIpAddresses() {
@@ -225,8 +230,13 @@ function createAppServer(options = {}) {
     }
   }
 
+  function getStaffAuth(req) {
+    return auth.getAuthInfoFromCookieHeader(req.headers.cookie);
+  }
+
   function getStaffUser(req) {
-    return auth.getUserFromCookieHeader(req.headers.cookie);
+    const info = getStaffAuth(req);
+    return info ? info.user : null;
   }
 
   function requireStaffApi(req, res, next) {
@@ -236,11 +246,12 @@ function createAppServer(options = {}) {
     if (!isSameOriginMutationValid(req)) {
       return res.status(403).json({ error: 'Cross-origin request rejected' });
     }
-    const user = getStaffUser(req);
-    if (!user) {
+    const info = getStaffAuth(req);
+    if (!info) {
       return res.status(401).json({ error: 'Authentication required' });
     }
-    req.staffUser = user;
+    req.staffAuth = info;
+    req.staffUser = info.user;
     return next();
   }
 
@@ -254,12 +265,13 @@ function createAppServer(options = {}) {
   }
 
   function requireStaffPage(req, res, next) {
-    const user = getStaffUser(req);
-    if (!user) {
+    const info = getStaffAuth(req);
+    if (!info) {
       const nextUrl = encodeURIComponent(req.originalUrl || '/panel/remote');
       return res.redirect(302, `/panel/login.html?next=${nextUrl}`);
     }
-    req.staffUser = user;
+    req.staffAuth = info;
+    req.staffUser = info.user;
     return next();
   }
 
@@ -320,30 +332,55 @@ function createAppServer(options = {}) {
       return res.status(429).json({ error: 'Too many failed login attempts. Try again in 10 minutes.' });
     }
 
-    const { username, password } = req.body || {};
+    const { username, password, sessionTimeoutMinutes } = req.body || {};
     const result = auth.authenticateDetailed(username, password);
     if (!result.ok) {
       auth.recordFailure(ip);
       return res.status(401).json({ error: result.error });
     }
 
+    let overrideTtlMs = null;
+    let customLoginTimeout = false;
+    if (
+      sessionTimeoutMinutes !== undefined &&
+      sessionTimeoutMinutes !== null &&
+      sessionTimeoutMinutes !== ''
+    ) {
+      try {
+        overrideTtlMs = auth.getEffectiveSessionTtlMs(result.user, sessionTimeoutMinutes);
+        customLoginTimeout = true;
+      } catch (err) {
+        return res.status(400).json({ error: err.message });
+      }
+    }
+
     auth.clearFailures(ip);
-    const token = auth.issueSessionToken(result.user);
+    const issued = auth.issueSessionWithMeta(result.user, overrideTtlMs, { customLoginTimeout });
     res.setHeader(
       'Set-Cookie',
-      auth.buildSessionCookie(token, {
-        isHttps: req.protocol === 'https',
+      auth.buildSessionCookie(issued.token, {
+        isHttps: isRequestHttps(req),
         wildcardDomain,
+        maxAgeMs: issued.ttlMs,
       })
     );
-    return res.json({ ok: true, user: result.user });
+    return res.json({
+      ok: true,
+      user: result.user,
+      sessionExpiresAt: issued.exp,
+      sessionTimeoutMinutes: issued.sessionTimeoutMinutes,
+    });
   });
 
   app.post('/api/auth/logout', (req, res) => {
+    const info = getStaffAuth(req);
+    if (info && info.sid) {
+      auth.revokeSession(info.sid);
+    }
     res.setHeader(
       'Set-Cookie',
       auth.buildClearCookie({
-        isHttps: req.protocol === 'https',
+        isHttps: isRequestHttps(req),
         wildcardDomain,
       })
     );
@@ -351,9 +388,68 @@ function createAppServer(options = {}) {
   });
 
   app.get('/api/auth/me', (req, res) => {
-    const user = getStaffUser(req);
-    if (!user) return res.status(401).json({ authenticated: false });
-    return res.json({ authenticated: true, user });
+    const info = getStaffAuth(req);
+    if (!info) return res.status(401).json({ authenticated: false });
+    return res.json({
+      authenticated: true,
+      user: info.user,
+      sessionExpiresAt: info.exp,
+      sessionTimeoutMinutes: info.sessionTimeoutMinutes,
+    });
+  });
+
+  app.post('/api/auth/keepalive', requireStaffApi, (req, res) => {
+    const freshUser = auth.getPublicUser(req.staffUser.username);
+    if (!freshUser || !freshUser.active) {
+      return res.status(401).json({ error: 'Account inactive or suspended' });
+    }
+    const overrideTtlMs = req.staffAuth.custom ? req.staffAuth.ttlMs : null;
+    const issued = auth.issueSessionWithMeta(freshUser, overrideTtlMs, {
+      sid: req.staffAuth.sid,
+      customLoginTimeout: Boolean(req.staffAuth.custom),
+    });
+    res.setHeader(
+      'Set-Cookie',
+      auth.buildSessionCookie(issued.token, {
+        isHttps: isRequestHttps(req),
+        wildcardDomain,
+        maxAgeMs: issued.ttlMs,
+      })
+    );
+    return res.json({
+      ok: true,
+      sessionExpiresAt: issued.exp,
+      sessionTimeoutMinutes: issued.sessionTimeoutMinutes,
+    });
+  });
+
+  app.patch('/api/auth/session-timeout', requireStaffApi, smallJsonParser, (req, res) => {
+    try {
+      const updated = auth.updateOwnSessionTimeout(
+        req.staffUser.username,
+        (req.body || {}).sessionTimeoutMinutes
+      );
+      const issued = auth.issueSessionWithMeta(updated, null, {
+        sid: req.staffAuth.sid,
+        customLoginTimeout: false,
+      });
+      res.setHeader(
+        'Set-Cookie',
+        auth.buildSessionCookie(issued.token, {
+          isHttps: isRequestHttps(req),
+          wildcardDomain,
+          maxAgeMs: issued.ttlMs,
+        })
+      );
+      return res.json({
+        ok: true,
+        user: updated,
+        sessionExpiresAt: issued.exp,
+        sessionTimeoutMinutes: issued.sessionTimeoutMinutes,
+      });
+    } catch (err) {
+      return res.status(400).json({ error: err.message });
+    }
   });
 
   app.post('/api/auth/password', requireStaffApi, smallJsonParser, (req, res) => {
@@ -1005,7 +1101,7 @@ function createAppServer(options = {}) {
     return res.send(imgBuf);
   });
 
-  // 6. Protected Path-based Router Proxy (`/r/<code>/*`)
+  // 6. Protected Path-based Router Proxy (`/r/<token-or-code>/*`)
   app.all(['/r/:code', '/r/:code/*'], requireStaffPage, rawBodyParser, (req, res) => {
     const session = store.getByCodeOrSlug(req.params.code);
     if (!session) {
@@ -1015,12 +1111,21 @@ function createAppServer(options = {}) {
       return res.status(403).send('Access denied: session belongs to another company/user.');
     }
 
-    const prefix = `/r/${session.code}`;
-    if (req.path === prefix) {
-      return res.redirect(302, `${prefix}/`);
+    const rawIdentifier = String(req.params.code || '').trim();
+    const routeId =
+      rawIdentifier.toLowerCase() === String(session.slug || '').toLowerCase()
+        ? session.slug
+        : session.code;
+    const prefix = `/r/${routeId}`;
+    if (req.path === prefix || req.path === `/r/${rawIdentifier}`) {
+      if (req.path === prefix) {
+        return res.redirect(302, `${prefix}/`);
+      }
     }
 
-    const suffix = req.params[0] ? `/${req.params[0]}` : '/';
+    let suffix = req.params[0] ? `/${req.params[0]}` : '/';
+    suffix = stripDuplicateProxyPrefix(suffix, prefix);
+    suffix = stripDuplicateProxyPrefix(suffix, `/r/${session.code}`);
     const queryIdx = req.originalUrl.indexOf('?');
     const query = queryIdx >= 0 ? req.originalUrl.slice(queryIdx) : '';
 
@@ -1031,6 +1136,7 @@ function createAppServer(options = {}) {
       res,
       targetPath: `${suffix}${query}`,
       prefix,
+      routeId,
     });
   });
 
@@ -1040,13 +1146,17 @@ function createAppServer(options = {}) {
     if (referer.includes('/panel')) return null;
     const refMatch = referer.match(/\/r\/(\d{6}|rx-[a-f0-9]+)/i);
     const cookieCode = parseCookieValue(req.headers.cookie, 'sb_active_code');
-    const code = (refMatch && refMatch[1]) || cookieCode;
-    if (!code) return null;
-    const session = store.getByCodeOrSlug(code);
+    const identifier = (refMatch && refMatch[1]) || cookieCode;
+    if (!identifier) return null;
+    const session = store.getByCodeOrSlug(identifier);
     if (!session || session.status !== 'connected' || !canAccessSession(user, session)) {
       return null;
     }
-    return session;
+    const routeId =
+      String(identifier).toLowerCase() === String(session.slug || '').toLowerCase()
+        ? session.slug
+        : session.code;
+    return { session, routeId };
   }
 
   // 7. Serve ISP Technician Dashboard UI & Privacy Policy
@@ -1071,12 +1181,19 @@ function createAppServer(options = {}) {
   // 8. Protected Fallback Catcher
   app.use(rawBodyParser, (req, res, next) => {
     const user = getStaffUser(req);
-    const session = resolveFallbackSession(req, user);
-    if (!session) return next();
+    const resolved = resolveFallbackSession(req, user);
+    if (!resolved) return next();
+    const { session, routeId } = resolved;
+    const prefix = `/r/${routeId}`;
 
     const dest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
-    if (req.method === 'GET' && dest === 'document' && !req.originalUrl.startsWith(`/r/${session.code}`)) {
-      return res.redirect(302, `/r/${session.code}${req.originalUrl}`);
+    if (
+      req.method === 'GET' &&
+      dest === 'document' &&
+      !req.originalUrl.startsWith(prefix) &&
+      !req.originalUrl.startsWith(`/r/${session.code}`)
+    ) {
+      return res.redirect(302, `${prefix}${req.originalUrl}`);
     }
 
     return forwardHttpToPhone({
@@ -1085,7 +1202,8 @@ function createAppServer(options = {}) {
       req,
       res,
       targetPath: req.originalUrl || '/',
-      prefix: `/r/${session.code}`,
+      prefix,
+      routeId,
     });
   });
 
@@ -1116,8 +1234,8 @@ function createAppServer(options = {}) {
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     if (url.pathname === '/ws/panel') {
-      const user = getStaffUser(req);
-      if (!user) {
+      const authInfo = getStaffAuth(req);
+      if (!authInfo) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
         socket.destroy();
         return;
@@ -1128,7 +1246,8 @@ function createAppServer(options = {}) {
         return;
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
-        ws._staffUser = user;
+        ws._staffAuth = authInfo;
+        ws._staffUser = authInfo.user;
         activePanelSockets++;
         ws.once('close', () => {
           activePanelSockets = Math.max(0, activePanelSockets - 1);
@@ -1162,7 +1281,7 @@ function createAppServer(options = {}) {
 
   wss.on('connection', (ws, _req, url) => {
     if (url.pathname === '/ws/panel') {
-      handlePanelWebSocket(ws, store, auth, tickets, reports, ws._staffUser, {
+      handlePanelWebSocket(ws, store, auth, tickets, reports, ws._staffAuth || { user: ws._staffUser }, {
         ispName,
         wildcardDomain,
         publicProtocol,
@@ -1183,13 +1302,30 @@ function buildRouterUrl(req, session, { wildcardDomain, publicProtocol }) {
     return `${publicProtocol}://${session.slug}.${wildcardDomain}/`;
   }
   const host = (req && req.get && req.get('host')) || `localhost:${process.env.PORT || 3000}`;
-  const proto = (req && req.protocol) || 'http';
-  return `${proto}://${host}/r/${session.code}/`;
+  const proto = isRequestHttps(req) ? 'https' : (req && req.protocol) || 'http';
+  return `${proto}://${host}/r/${session.slug || session.code}/`;
 }
 
-function handlePanelWebSocket(ws, store, auth, tickets, reports, staffUser, config) {
+function handlePanelWebSocket(ws, store, auth, tickets, reports, staffAuth, config) {
+  const staffUser = (staffAuth && staffAuth.user) || staffAuth;
+  const sessionSid = staffAuth && staffAuth.sid;
+  const initialExp = (staffAuth && staffAuth.exp) || 0;
+
+  const isWsSessionAlive = () => {
+    if (!initialExp) return true;
+    const deadline = auth.getSessionExpiry(sessionSid, initialExp);
+    return Date.now() <= deadline;
+  };
+
   const sendSnapshot = () => {
     if (ws.readyState !== 1) return;
+    if (!isWsSessionAlive()) {
+      try {
+        ws.send(JSON.stringify({ type: 'session_expired' }));
+      } catch {}
+      ws.close(4001, 'Session timed out');
+      return;
+    }
     const freshUser = auth.getPublicUser(staffUser.username);
     if (!freshUser || !freshUser.active) {
       ws.close(1008, 'Account disabled');
@@ -1221,11 +1357,22 @@ function handlePanelWebSocket(ws, store, auth, tickets, reports, staffUser, conf
   };
 
   sendSnapshot();
+  const expiryTimer = setInterval(() => {
+    if (ws.readyState === 1 && !isWsSessionAlive()) {
+      try {
+        ws.send(JSON.stringify({ type: 'session_expired' }));
+      } catch {}
+      ws.close(4001, 'Session timed out');
+    }
+  }, 5000);
+  if (expiryTimer.unref) expiryTimer.unref();
+
   const unsubStore = store.subscribe(() => sendSnapshot());
   const unsubAuth = auth.subscribe(() => sendSnapshot());
   const unsubTickets = tickets.subscribe(() => sendSnapshot());
   const unsubReports = reports.subscribe(() => sendSnapshot());
   const cleanup = () => {
+    clearInterval(expiryTimer);
     unsubStore();
     unsubAuth();
     unsubTickets();

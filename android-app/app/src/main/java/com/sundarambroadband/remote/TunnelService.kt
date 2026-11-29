@@ -407,7 +407,7 @@ class TunnelService : Service() {
     private fun isSafeRelativePath(path: String): Boolean {
         if (!path.startsWith("/")) return false
         if (path.startsWith("//")) return false
-        if (path.contains("://") || path.contains("\\") || path.contains("@")) return false
+        if (path.contains("://") || path.contains("\\")) return false
         if (path.contains("..")) return false
         return path.none { it.code < 0x20 || it.code == 0x7F }
     }
@@ -432,7 +432,11 @@ class TunnelService : Service() {
         }
 
         val parsedTarget = "$targetScheme://$targetIp:$targetPort$safePath".toHttpUrlOrNull()
-        if (parsedTarget == null || parsedTarget.host != targetIp) {
+        if (parsedTarget == null ||
+            parsedTarget.host != targetIp ||
+            parsedTarget.username.isNotEmpty() ||
+            parsedTarget.password.isNotEmpty()
+        ) {
             sendErrorResponse(ws, reqId, 400, "Blocked untrusted target host")
             return
         }
@@ -474,55 +478,90 @@ class TunnelService : Service() {
             val builtRequest = reqBuilder
                 .header("Connection", "close")
                 .build()
-            client.newCall(builtRequest).enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    sendErrorResponse(ws, reqId, 502, "Router unreachable ($lockedRouterIp)")
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    response.use { resp ->
-                        val source = resp.body?.source()
-                        val resBytes = if (source != null) {
-                            source.request(MAX_ROUTER_RESPONSE_BYTES.toLong() + 1L)
-                            val buf = source.buffer.readByteArray(
-                                minOf(source.buffer.size, MAX_ROUTER_RESPONSE_BYTES.toLong())
-                            )
-                            buf
-                        } else {
-                            ByteArray(0)
-                        }
-
-                        val resHeaders = JSONObject()
-                        for ((k, values) in resp.headers.toMultimap()) {
-                            val lower = k.lowercase(Locale.US)
-                            if (lower in setOf("content-encoding", "content-length", "transfer-encoding")) continue
-                            if (values.size > 1 || lower == "set-cookie") {
-                                val arr = JSONArray()
-                                values.forEach { arr.put(it) }
-                                resHeaders.put(k, arr)
-                            } else if (values.isNotEmpty()) {
-                                resHeaders.put(k, values.first())
-                            }
-                        }
-
-                        val resJson = JSONObject().apply {
-                            put("type", "http_response")
-                            put("reqId", reqId)
-                            put("status", resp.code)
-                            put("headers", resHeaders)
-                            put("bodyBase64", Base64.encodeToString(resBytes, Base64.NO_WRAP))
-                        }
-                        ws.send(resJson.toString())
-
-                        TunnelStateBus.update {
-                            it.copy(bytesUsed = it.bytesUsed + reqBytes.size + resBytes.size)
-                        }
-                    }
-                }
-            })
+            val maxAttempts = if (method in setOf("GET", "HEAD", "OPTIONS")) 3 else 1
+            enqueueRouterCallWithRetry(
+                client = client,
+                request = builtRequest,
+                ws = ws,
+                reqId = reqId,
+                targetIp = targetIp,
+                reqSize = reqBytes.size,
+                attemptsRemaining = maxAttempts
+            )
         } catch (_: IllegalArgumentException) {
             sendErrorResponse(ws, reqId, 400, "Blocked malformed request header")
         }
+    }
+
+    private fun enqueueRouterCallWithRetry(
+        client: OkHttpClient,
+        request: Request,
+        ws: WebSocket,
+        reqId: String,
+        targetIp: String,
+        reqSize: Int,
+        attemptsRemaining: Int
+    ) {
+        client.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (attemptsRemaining > 1 && !stopping) {
+                    serviceScope.launch {
+                        kotlinx.coroutines.delay(120L)
+                        enqueueRouterCallWithRetry(
+                            client = client,
+                            request = request,
+                            ws = ws,
+                            reqId = reqId,
+                            targetIp = targetIp,
+                            reqSize = reqSize,
+                            attemptsRemaining = attemptsRemaining - 1
+                        )
+                    }
+                    return
+                }
+                sendErrorResponse(ws, reqId, 502, "Router unreachable ($targetIp)")
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val source = resp.body?.source()
+                    val resBytes = if (source != null) {
+                        source.request(MAX_ROUTER_RESPONSE_BYTES.toLong() + 1L)
+                        source.buffer.readByteArray(
+                            minOf(source.buffer.size, MAX_ROUTER_RESPONSE_BYTES.toLong())
+                        )
+                    } else {
+                        ByteArray(0)
+                    }
+
+                    val resHeaders = JSONObject()
+                    for ((k, values) in resp.headers.toMultimap()) {
+                        val lower = k.lowercase(Locale.US)
+                        if (lower in setOf("content-encoding", "content-length", "transfer-encoding")) continue
+                        if (values.size > 1 || lower == "set-cookie") {
+                            val arr = JSONArray()
+                            values.forEach { arr.put(it) }
+                            resHeaders.put(k, arr)
+                        } else if (values.isNotEmpty()) {
+                            resHeaders.put(k, values.first())
+                        }
+                    }
+
+                    val resJson = JSONObject().apply {
+                        put("type", "http_response")
+                        put("reqId", reqId)
+                        put("status", resp.code)
+                        put("headers", resHeaders)
+                        put("bodyBase64", Base64.encodeToString(resBytes, Base64.NO_WRAP))
+                    }
+                    ws.send(resJson.toString())
+
+                    TunnelStateBus.update {
+                        it.copy(bytesUsed = it.bytesUsed + reqSize + resBytes.size)
+                    }
+                }
+            }
+        })
     }
 
     private fun sendErrorResponse(ws: WebSocket, reqId: String, status: Int, msg: String) {
@@ -611,8 +650,8 @@ class TunnelService : Service() {
         expectedHost: String
     ): OkHttpClient {
         val routerDispatcher = Dispatcher().apply {
-            maxRequests = 32
-            maxRequestsPerHost = 4
+            maxRequests = 16
+            maxRequestsPerHost = 1
         }
         val builder = OkHttpClient.Builder()
             .socketFactory(wifiNet.socketFactory)

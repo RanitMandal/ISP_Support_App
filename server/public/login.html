@@ -16,6 +16,7 @@
       <h1 class="login-title">Staff Support Login</h1>
       <p class="login-subtitle">Sign in with your Sundaram Broadband technician or admin account to manage remote router sessions.</p>
 
+      <div id="loginNotice" class="credit-note hidden"></div>
       <div id="loginError" class="alert-error hidden"></div>
 
       <form id="loginForm">
@@ -28,6 +29,19 @@
           <button type="button" id="togglePass" class="pass-toggle" aria-label="Show password">Show</button>
         </div>
 
+        <label for="loginSessionTimeout">Auto-Logout Session Timer</label>
+        <select id="loginSessionTimeout">
+          <option value="">Use Account Default</option>
+          <option value="15">15 minutes</option>
+          <option value="30">30 minutes</option>
+          <option value="60">1 hour</option>
+          <option value="120">2 hours</option>
+          <option value="240">4 hours</option>
+          <option value="480">8 hours</option>
+          <option value="720">12 hours</option>
+          <option value="1440">24 hours</option>
+        </select>
+
         <button type="submit" id="btnLoginSubmit" class="btn btn-primary btn-full">Sign In</button>
       </form>
 
@@ -39,10 +53,18 @@
 
   <script>
     const loginForm = document.getElementById('loginForm');
+    const loginNotice = document.getElementById('loginNotice');
     const loginError = document.getElementById('loginError');
     const passInput = document.getElementById('loginPassword');
+    const timeoutSelect = document.getElementById('loginSessionTimeout');
     const togglePass = document.getElementById('togglePass');
     const btnSubmit = document.getElementById('btnLoginSubmit');
+
+    const initParams = new URLSearchParams(window.location.search);
+    if (initParams.get('reason') === 'timeout') {
+      loginNotice.textContent = 'Your portal session timed out and you were logged out automatically. Please sign in again.';
+      loginNotice.classList.remove('hidden');
+    }
 
     function getNextPath() {
       const params = new URLSearchParams(window.location.search);
@@ -66,14 +88,19 @@
       btnSubmit.disabled = true;
       btnSubmit.textContent = 'Signing in...';
 
+      const payload = {
+        username: document.getElementById('loginUsername').value.trim(),
+        password: passInput.value,
+      };
+      if (timeoutSelect.value) {
+        payload.sessionTimeoutMinutes = Number(timeoutSelect.value);
+      }
+
       try {
         const res = await fetch('/api/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            username: document.getElementById('loginUsername').value.trim(),
-            password: passInput.value,
-          }),
+          body: JSON.stringify(payload),
         });
         const data = await res.json();
         if (!res.ok) {

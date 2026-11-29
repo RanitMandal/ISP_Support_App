@@ -281,7 +281,7 @@ class SessionStore {
     }
 
     const code = this.generateUniqueCode();
-    const slug = `rx-${crypto.randomBytes(4).toString('hex')}`;
+    const slug = `rx-${crypto.randomBytes(8).toString('hex')}`;
     const now = Date.now();
 
     const session = {

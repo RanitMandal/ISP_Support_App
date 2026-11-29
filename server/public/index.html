@@ -31,6 +31,7 @@
         <button id="btnNoticeBanner" class="btn btn-ghost hidden">Notice</button>
         <button id="btnManageUsers" class="btn btn-ghost hidden">Users &amp; Tokens</button>
         <button id="btnCreditLedger" class="btn btn-ghost">Token Log</button>
+        <button id="sessionTimerBadge" class="session-pill" title="Auto-logout countdown (click to configure timer)">Session: --:--</button>
         <button id="btnAccountMenu" class="btn btn-ghost">Account</button>
         <button id="btnLogout" class="btn btn-danger-outline">Logout</button>
       </div>
@@ -135,13 +136,33 @@
     </div>
   </div>
 
-  <!-- Change Own Password Modal -->
+  <!-- Account, Auto-Logout Timer & Password Modal -->
   <div id="accountModal" class="modal hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
+    <div class="modal-card modal-scroll">
       <div class="modal-head">
-        <h3>Change Password</h3>
+        <h3>Account &amp; Auto-Logout Timer</h3>
         <button id="btnCloseAccountModal" class="icon-btn" aria-label="Close">&times;</button>
       </div>
+      <div id="sessionTimeoutError" class="alert-error hidden"></div>
+      <form id="sessionTimeoutForm" class="section-box">
+        <label for="ownSessionTimeout">Auto-Logout After Inactivity (minutes, 1 – 1440)</label>
+        <input id="ownSessionTimeout" type="number" min="1" max="1440" value="60" required />
+        <div class="quick-amounts">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setOwnSessionTimeoutPreset(15)">15m</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setOwnSessionTimeoutPreset(30)">30m</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setOwnSessionTimeoutPreset(60)">1h</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setOwnSessionTimeoutPreset(120)">2h</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setOwnSessionTimeoutPreset(240)">4h</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setOwnSessionTimeoutPreset(720)">12h</button>
+        </div>
+        <p class="hint">Automatically logs out this portal session if inactive for this duration.</p>
+        <div class="modal-actions">
+          <button type="submit" class="btn btn-primary btn-sm">Save Auto-Logout Timer</button>
+        </div>
+      </form>
+
+      <hr class="modal-sep" />
+
       <div id="passwordError" class="alert-error hidden"></div>
       <form id="changePasswordForm">
         <label for="curPassword">Current Password</label>
@@ -149,14 +170,14 @@
         <label for="newPassword">New Password (min 6 chars)</label>
         <input id="newPassword" type="password" minlength="6" required />
         <div class="modal-actions">
-          <button type="button" id="btnCancelAccountModal" class="btn btn-ghost">Cancel</button>
+          <button type="button" id="btnCancelAccountModal" class="btn btn-ghost">Close</button>
           <button type="submit" class="btn btn-primary">Update Password</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- Super Admin / Admin User & Token Management Modal -->
+  <!-- Admin / Super Admin User & Token Management Modal -->
   <div id="usersModal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-card modal-xl">
       <div class="modal-head">
@@ -178,10 +199,40 @@
         </select>
         <select id="newParentAdmin" class="hidden"></select>
         <input id="newUserCredits" type="number" min="0" value="10" placeholder="Tokens" title="Initial Tokens (1 token = 1 code)" />
+        <input id="newUserSessionTimeout" type="number" min="1" max="1440" value="60" placeholder="Timeout (min)" title="Auto-logout timeout in minutes (1-1440)" />
         <button type="submit" class="btn btn-primary">Create Account</button>
       </form>
 
       <div id="usersList" class="users-list"></div>
+    </div>
+  </div>
+
+  <!-- Admin / Super Admin Set User Auto-Logout Timeout Modal -->
+  <div id="userTimeoutModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="userTimeoutTitle">Set User Auto-Logout Timer</h3>
+        <button id="btnCloseUserTimeoutModal" class="icon-btn" aria-label="Close">&times;</button>
+      </div>
+      <div id="userTimeoutError" class="alert-error hidden"></div>
+      <form id="userTimeoutForm">
+        <input id="userTimeoutUsername" type="hidden" />
+        <label for="userTimeoutMinutes">Auto-Logout Timeout (minutes, 1 – 1440)</label>
+        <input id="userTimeoutMinutes" type="number" min="1" max="1440" value="60" required />
+        <div class="quick-amounts">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setManagedTimeoutPreset(15)">15m</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setManagedTimeoutPreset(30)">30m</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setManagedTimeoutPreset(60)">1h</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setManagedTimeoutPreset(120)">2h</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setManagedTimeoutPreset(240)">4h</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setManagedTimeoutPreset(480)">8h</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="setManagedTimeoutPreset(1440)">24h</button>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="btnCancelUserTimeoutModal" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Timer</button>
+        </div>
+      </form>
     </div>
   </div>
 
