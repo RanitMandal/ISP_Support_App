@@ -590,6 +590,13 @@ function connectPanelSocket() {
         state.lanIps = data.lanIps || [];
         state.wildcardDomain = data.wildcardDomain || null;
         if (data.user) state.user = data.user;
+        if (data.sessionExpiresAt && (!state.sessionExpiresAt || data.sessionExpiresAt > state.sessionExpiresAt)) {
+          state.sessionExpiresAt = data.sessionExpiresAt;
+          renderSessionCountdown();
+        }
+        if (data.sessionTimeoutMinutes) {
+          state.sessionTimeoutMinutes = data.sessionTimeoutMinutes;
+        }
         updateTicketBadge();
         updateReportsBadge();
         if (!el.ticketsModal.classList.contains('hidden')) {
@@ -785,7 +792,8 @@ window.openLogModal = (code) => {
   if (!session) return;
   el.logModalTitle.textContent = `Activity — ${session.customerName} (${formatCode(code)})`;
   const logs = session.activityLogs || [];
-  el.logModalBody.innerHTML = logs.length
+  const traces = session.proxyTraces || [];
+  const activityHtml = logs.length
     ? logs
         .map(
           (l) => `
@@ -796,6 +804,31 @@ window.openLogModal = (code) => {
         )
         .join('')
     : '<div class="empty-state">No activity yet.</div>';
+
+  const traceHtml = traces.length
+    ? `<div style="margin-top:14px;"><strong>Router HTTP Trace (latest ${traces.length})</strong></div>` +
+      traces
+        .slice()
+        .reverse()
+        .map((t) => {
+          const ok = Number(t.status) >= 200 && Number(t.status) < 400;
+          const badgeColor = ok ? '#16a34a' : '#dc2626';
+          return `
+        <div class="log-row" style="font-size:12px;">
+          <span class="log-time">${escapeHtml(t.timeLabel || '')}</span>
+          <span>
+            <strong style="color:${badgeColor};">${escapeHtml(String(t.status))}</strong>
+            <code>${escapeHtml(t.method)} ${escapeHtml(t.path)}</code>
+            ${t.contentType ? `<span class="hint">· ${escapeHtml(t.contentType)}</span>` : ''}
+            <span class="hint">· ${formatBytes(t.bytes || 0)}</span>
+            ${t.error ? `<span style="color:#dc2626;"> · ${escapeHtml(t.error)}</span>` : ''}
+          </span>
+        </div>`;
+        })
+        .join('')
+    : '';
+
+  el.logModalBody.innerHTML = activityHtml + traceHtml;
   el.logModal.classList.remove('hidden');
 };
 

@@ -315,6 +315,7 @@ class SessionStore {
       bytesUsed: 0,
       extendCount: 0,
       activityLogs: [],
+      proxyTraces: [],
       photos: [],
       phoneClaimed: false,
       ws: null,
@@ -494,6 +495,34 @@ class SessionStore {
     return entry;
   }
 
+  addProxyTrace(session, { method = 'GET', path = '/', status = 200, contentType = '', bytes = 0, error = '' } = {}) {
+    if (!session) return null;
+    if (!Array.isArray(session.proxyTraces)) {
+      session.proxyTraces = [];
+    }
+    const now = Date.now();
+    const trace = {
+      timeLabel: new Date(now).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }),
+      method: sanitizeShortText(method, 'GET', 10),
+      path: sanitizeShortText(path, '/', 140),
+      status: Math.max(0, Math.floor(Number(status) || 0)),
+      contentType: sanitizeShortText(String(contentType || '').split(';')[0], '', 48),
+      bytes: Math.max(0, Math.floor(Number(bytes) || 0)),
+      error: sanitizeShortText(error, '', 96),
+    };
+    session.proxyTraces.push(trace);
+    if (session.proxyTraces.length > 40) {
+      session.proxyTraces.shift();
+    }
+    this.emitChange('trace_added', session);
+    return trace;
+  }
+
   endSession(code, reason = 'Ended by operator') {
     const session = this.getByCode(code);
     if (!session) return null;
@@ -573,6 +602,7 @@ class SessionStore {
       phoneMeta: session.phoneMeta,
       bytesUsed: session.bytesUsed,
       activityLogs: session.activityLogs,
+      proxyTraces: session.proxyTraces || [],
       photoCount: (session.photos || []).length,
       latestPhotoAt: session.photos && session.photos[0] ? session.photos[0].timestamp : null,
       extendCount: session.extendCount || 0,

@@ -1927,6 +1927,7 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
     assert.equal(dupRes.status, 200);
     assert.ok((dupRes.headers.get('content-type') || '').includes('text/html'));
     const dupHtml = await dupRes.text();
+    assert.ok(dupHtml.includes('<title>TL-WR840N</title>'));
     assert.ok(dupHtml.includes(`"/r/${created.slug}/cgi?1&5"`));
 
     // Fallback /api/info removes panel CSP / X-Frame-Options headers before sending router JSON
@@ -1945,6 +1946,14 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
     assert.equal(httpsRedir.status, 302);
     assert.ok((httpsRedir.headers.get('location') || '').startsWith(`https://`));
     assert.ok((httpsRedir.headers.get('location') || '').endsWith(`/r/${created.slug}/login.htm`));
+
+    // Verify /panel/app.js enforces no-store cache headers & proxyTraces captured requests
+    const appJsRes = await fetch(`${ctx.baseUrl}/panel/app.js?v=1604`, { headers: { Cookie: superCookie } });
+    assert.equal(appJsRes.status, 200);
+    assert.match(appJsRes.headers.get('cache-control') || '', /no-store/);
+    const snapJson = await (await fetch(`${ctx.baseUrl}/api/sessions`, { headers: { Cookie: superCookie } })).json();
+    const s = snapJson.sessions.find((x) => x.code === created.code);
+    assert.ok(Array.isArray(s.proxyTraces) && s.proxyTraces.some((t) => t.path === '/cgi?1&5' && t.status === 200));
 
     phoneWs.close();
   });

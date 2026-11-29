@@ -53,8 +53,8 @@ function isRequestHttps(req) {
 function stripDuplicateProxyPrefix(rawPath, prefix) {
   let out = String(rawPath || '/');
   if (!prefix) return out;
-  while (out === `${prefix}${prefix}` || out.startsWith(`${prefix}${prefix}/`)) {
-    out = out.slice(prefix.length);
+  while (out === prefix || out.startsWith(`${prefix}/`)) {
+    out = out.slice(prefix.length) || '/';
   }
   return out || '/';
 }
@@ -775,8 +775,29 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
       ? rewriteBodyForPrefix(rawBodyBuf, effectiveContentType, prefix, routerIp, req.headers)
       : rawBodyBuf;
 
+    if (typeof store.addProxyTrace === 'function') {
+      store.addProxyTrace(session, {
+        method: req.method,
+        path: cleanTargetPath,
+        status,
+        contentType: effectiveContentType,
+        bytes: rawBodyBuf.length,
+        error: status >= 400 ? rawBodyBuf.subarray(0, 96).toString('utf8') : '',
+      });
+    }
+
     res.send(finalBody);
   } catch (err) {
+    if (typeof store.addProxyTrace === 'function') {
+      store.addProxyTrace(session, {
+        method: req.method,
+        path: cleanTargetPath,
+        status: 504,
+        contentType: 'text/plain',
+        bytes: 0,
+        error: err && err.message ? err.message : 'Timeout',
+      });
+    }
     res
       .status(504)
       .send(

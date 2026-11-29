@@ -1161,22 +1161,36 @@ function createAppServer(options = {}) {
 
   // 7. Serve ISP Technician Dashboard UI & Privacy Policy
   const publicDir = path.join(__dirname, '..', 'public');
+  const setNoStorePanelHeaders = (res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+  };
   app.get(['/privacy', '/privacy.html'], (_req, res) => {
     res.sendFile(path.join(publicDir, 'privacy.html'));
   });
   app.get(['/panel/login', '/panel/login.html'], (_req, res) => {
+    setNoStorePanelHeaders(res);
     res.sendFile(path.join(publicDir, 'login.html'));
   });
   app.get('/', requireStaffPage, (req, res, next) => {
     if (resolveFallbackSession(req, req.staffUser)) {
       return next();
     }
+    setNoStorePanelHeaders(res);
     return res.sendFile(path.join(publicDir, 'index.html'));
   });
   app.get(['/panel', '/panel/', '/panel/index.html', '/panel/remote'], requireStaffPage, (_req, res) => {
+    setNoStorePanelHeaders(res);
     res.sendFile(path.join(publicDir, 'index.html'));
   });
-  app.use('/panel', express.static(publicDir, { index: false }));
+  app.use(
+    '/panel',
+    express.static(publicDir, {
+      index: false,
+      etag: false,
+      setHeaders: (res) => setNoStorePanelHeaders(res),
+    })
+  );
 
   // 8. Protected Fallback Catcher
   app.use(rawBodyParser, (req, res, next) => {
@@ -1342,6 +1356,15 @@ function handlePanelWebSocket(ws, store, auth, tickets, reports, staffAuth, conf
       .listPublicReports()
       .filter((r) => canAccessTicket(freshUser, r));
 
+    const currentDeadline = initialExp ? auth.getSessionExpiry(sessionSid, initialExp) : 0;
+    const currentTimeoutMin = Math.max(
+      1,
+      Math.round(
+        ((staffAuth && staffAuth.ttlMs) ||
+          (freshUser.sessionTimeoutMinutes || 60) * 60 * 1000) / 60000
+      )
+    );
+
     ws.send(
       JSON.stringify({
         type: 'snapshot',
@@ -1349,6 +1372,8 @@ function handlePanelWebSocket(ws, store, auth, tickets, reports, staffAuth, conf
         wildcardDomain: config.wildcardDomain || null,
         lanIps: getLanIpAddresses(),
         user: freshUser,
+        sessionExpiresAt: currentDeadline || null,
+        sessionTimeoutMinutes: currentTimeoutMin,
         sessions: visibleSessions,
         tickets: visibleTickets,
         reports: visibleReports,

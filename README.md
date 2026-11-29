@@ -14,9 +14,9 @@ Signed release test builds & server update archive (see [`SHA256SUMS.txt`](./rel
 
 | Package | Version | Size | Direct GitHub Download | SHA-256 |
 | :--- | :--- | :---: | :--- | :--- |
-| **Android Test App (APK)** | `v1.6.0-test` (`vc 11`) | `2.42 MB` | [Download APK](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) | `1124f704...6ddcd8d90` |
-| **Google Play Bundle (AAB)** | `v1.6.0-test` (`vc 11`) | `3.25 MB` | [Download AAB](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) | `d57208c5...0a89ac890e` |
-| **Relay Server Update (ZIP)** | `v1.6.0-test` (`srv 1.0.0`) | `425 KB` | [Download ZIP](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) | `72d7d925...61a4e770` |
+| **Android Test App (APK)** | `v1.6.0-test` (`vc 11`) | `2.42 MB` | [Download APK](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) | `9bd37150...e141af77` |
+| **Google Play Bundle (AAB)** | `v1.6.0-test` (`vc 11`) | `3.25 MB` | [Download AAB](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) | `5de69f5f...22b57d084` |
+| **Relay Server Update (ZIP)** | `v1.6.0-test` (`srv 1.0.0`) | `426 KB` | [Download ZIP](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) | `4fd675ce...79b0fcf` |
 
 ---
 

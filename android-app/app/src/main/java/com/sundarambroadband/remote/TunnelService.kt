@@ -477,6 +477,7 @@ class TunnelService : Service() {
 
             val builtRequest = reqBuilder
                 .header("Connection", "close")
+                .header("Accept-Encoding", "identity")
                 .build()
             val maxAttempts = if (method in setOf("GET", "HEAD", "OPTIONS")) 3 else 1
             enqueueRouterCallWithRetry(
@@ -519,46 +520,74 @@ class TunnelService : Service() {
                     }
                     return
                 }
-                sendErrorResponse(ws, reqId, 502, "Router unreachable ($targetIp)")
+                sendErrorResponse(ws, reqId, 502, "Router unreachable ($targetIp): ${e.message ?: "IO error"}")
             }
 
             override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    val source = resp.body?.source()
-                    val resBytes = if (source != null) {
-                        source.request(MAX_ROUTER_RESPONSE_BYTES.toLong() + 1L)
-                        source.buffer.readByteArray(
-                            minOf(source.buffer.size, MAX_ROUTER_RESPONSE_BYTES.toLong())
-                        )
-                    } else {
-                        ByteArray(0)
-                    }
+                try {
+                    response.use { resp ->
+                        val source = resp.body?.source()
+                        val resBytes = if (source != null) {
+                            try {
+                                source.request(MAX_ROUTER_RESPONSE_BYTES.toLong() + 1L)
+                            } catch (readErr: IOException) {
+                                // Some embedded TP-Link/Mercusys httpd daemons close TCP right after body write
+                                if (source.buffer.size <= 0L) {
+                                    throw readErr
+                                }
+                            }
+                            source.buffer.readByteArray(
+                                minOf(source.buffer.size, MAX_ROUTER_RESPONSE_BYTES.toLong())
+                            )
+                        } else {
+                            ByteArray(0)
+                        }
 
-                    val resHeaders = JSONObject()
-                    for ((k, values) in resp.headers.toMultimap()) {
-                        val lower = k.lowercase(Locale.US)
-                        if (lower in setOf("content-encoding", "content-length", "transfer-encoding")) continue
-                        if (values.size > 1 || lower == "set-cookie") {
-                            val arr = JSONArray()
-                            values.forEach { arr.put(it) }
-                            resHeaders.put(k, arr)
-                        } else if (values.isNotEmpty()) {
-                            resHeaders.put(k, values.first())
+                        val resHeaders = JSONObject()
+                        for ((k, values) in resp.headers.toMultimap()) {
+                            val lower = k.lowercase(Locale.US)
+                            if (lower in setOf("content-encoding", "content-length", "transfer-encoding")) continue
+                            if (values.size > 1 || lower == "set-cookie") {
+                                val arr = JSONArray()
+                                values.forEach { arr.put(it) }
+                                resHeaders.put(k, arr)
+                            } else if (values.isNotEmpty()) {
+                                resHeaders.put(k, values.first())
+                            }
+                        }
+
+                        val resJson = JSONObject().apply {
+                            put("type", "http_response")
+                            put("reqId", reqId)
+                            put("status", resp.code)
+                            put("headers", resHeaders)
+                            put("bodyBase64", Base64.encodeToString(resBytes, Base64.NO_WRAP))
+                        }
+                        ws.send(resJson.toString())
+
+                        TunnelStateBus.update {
+                            it.copy(bytesUsed = it.bytesUsed + reqSize + resBytes.size)
                         }
                     }
-
-                    val resJson = JSONObject().apply {
-                        put("type", "http_response")
-                        put("reqId", reqId)
-                        put("status", resp.code)
-                        put("headers", resHeaders)
-                        put("bodyBase64", Base64.encodeToString(resBytes, Base64.NO_WRAP))
+                } catch (e: IOException) {
+                    if (attemptsRemaining > 1 && !stopping) {
+                        serviceScope.launch {
+                            kotlinx.coroutines.delay(120L)
+                            enqueueRouterCallWithRetry(
+                                client = client,
+                                request = request,
+                                ws = ws,
+                                reqId = reqId,
+                                targetIp = targetIp,
+                                reqSize = reqSize,
+                                attemptsRemaining = attemptsRemaining - 1
+                            )
+                        }
+                        return
                     }
-                    ws.send(resJson.toString())
-
-                    TunnelStateBus.update {
-                        it.copy(bytesUsed = it.bytesUsed + reqSize + resBytes.size)
-                    }
+                    sendErrorResponse(ws, reqId, 502, "Router read error ($targetIp): ${e.message ?: "EOF"}")
+                } catch (e: Exception) {
+                    sendErrorResponse(ws, reqId, 502, "Router proxy error ($targetIp): ${e.javaClass.simpleName}")
                 }
             }
         })
