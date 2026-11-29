@@ -257,6 +257,7 @@ function render() {
       .map((s) => {
         const meta = s.phoneMeta || {};
         const routerUrl = buildRouterUrl(s);
+        const launchUrl = state.wildcardDomain ? `/panel/launch/${encodeURIComponent(s.slug || s.code)}` : routerUrl;
         const customerLabel = s.customerId
           ? `${escapeHtml(s.customerName)} · ${escapeHtml(s.customerId)}`
           : escapeHtml(s.customerName);
@@ -335,7 +336,7 @@ function render() {
               ${photoBtn}
               ${extendBtn}
               <button class="btn btn-ghost btn-sm" onclick="openLogModal('${s.code}')">Activity</button>
-              <a class="btn btn-primary btn-sm" href="${routerUrl}" target="_blank" rel="noopener" title="TLS Encrypted (HTTPS/WSS) · Opaque Private URL">&#128274; Open router</a>
+              <a class="btn btn-primary btn-sm" href="${launchUrl}" target="_blank" rel="noopener" title="TLS Encrypted (HTTPS/WSS) · Opaque Private URL">&#128274; Open router</a>
               <button class="btn btn-danger-outline btn-sm" onclick="endSession('${s.code}')">End</button>
             </div>
           </div>

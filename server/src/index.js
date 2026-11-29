@@ -280,7 +280,38 @@ function createAppServer(options = {}) {
     const subId = extractSubdomainSessionId(req.get('host'), wildcardDomain);
     if (!subId) return next();
 
-    const user = getStaffUser(req);
+    const session = store.getByCodeOrSlug(subId);
+    const launchParam = req.query && typeof req.query.sb_launch === 'string' ? req.query.sb_launch : '';
+    let user = getStaffUser(req);
+
+    if (launchParam) {
+      const launchInfo = auth.verifyWildcardLaunchToken(launchParam, subId);
+      if (launchInfo && session && canAccessSession(launchInfo.user, session)) {
+        const issued = auth.issueSessionWithMeta(launchInfo.user, launchInfo.ttlMs, {
+          sid: launchInfo.sid,
+          customLoginTimeout: launchInfo.custom,
+        });
+        res.setHeader(
+          'Set-Cookie',
+          auth.buildSessionCookie(issued.token, {
+            isHttps: isRequestHttps(req),
+            maxAgeMs: issued.ttlMs,
+          })
+        );
+        const qIndex = req.originalUrl.indexOf('?');
+        let cleanTarget = '/';
+        if (qIndex >= 0) {
+          const sp = new URLSearchParams(req.originalUrl.slice(qIndex + 1));
+          sp.delete('sb_launch');
+          const qs = sp.toString();
+          cleanTarget = `${req.path || '/'}${qs ? `?${qs}` : ''}`;
+        } else {
+          cleanTarget = req.path || '/';
+        }
+        return res.redirect(302, cleanTarget);
+      }
+    }
+
     if (!user) {
       if (req.method === 'GET' && String(req.headers.accept || '').includes('text/html')) {
         const loginBase = wildcardDomain ? `${publicProtocol}://panel.${wildcardDomain}` : '';
@@ -289,7 +320,6 @@ function createAppServer(options = {}) {
       return res.status(401).send('Staff login required.');
     }
 
-    const session = store.getByCodeOrSlug(subId);
     if (!session) {
       return res.status(404).send('Unknown or expired router session.');
     }
@@ -361,6 +391,7 @@ function createAppServer(options = {}) {
       auth.buildSessionCookie(issued.token, {
         isHttps: isRequestHttps(req),
         wildcardDomain,
+        requestHost: req.get('host'),
         maxAgeMs: issued.ttlMs,
       })
     );
@@ -382,6 +413,7 @@ function createAppServer(options = {}) {
       auth.buildClearCookie({
         isHttps: isRequestHttps(req),
         wildcardDomain,
+        requestHost: req.get('host'),
       })
     );
     return res.json({ ok: true });
@@ -413,6 +445,7 @@ function createAppServer(options = {}) {
       auth.buildSessionCookie(issued.token, {
         isHttps: isRequestHttps(req),
         wildcardDomain,
+        requestHost: req.get('host'),
         maxAgeMs: issued.ttlMs,
       })
     );
@@ -438,6 +471,7 @@ function createAppServer(options = {}) {
         auth.buildSessionCookie(issued.token, {
           isHttps: isRequestHttps(req),
           wildcardDomain,
+          requestHost: req.get('host'),
           maxAgeMs: issued.ttlMs,
         })
       );
@@ -1101,6 +1135,27 @@ function createAppServer(options = {}) {
     return res.send(imgBuf);
   });
 
+  // Cross-domain SSO launcher when PUBLIC_WILDCARD_DOMAIN is enabled (or clean redirect to /r/rx-...)
+  app.get('/panel/launch/:code', requireStaffPage, (req, res) => {
+    const session = store.getByCodeOrSlug(req.params.code);
+    if (!session) {
+      return res.status(404).send('Invalid or expired session code.');
+    }
+    if (!canAccessSession(req.staffUser, session)) {
+      return res.status(403).send('Access denied: session belongs to another company/user.');
+    }
+    if (wildcardDomain) {
+      const launchToken = auth.issueWildcardLaunchToken(req.staffAuth, session.slug);
+      const effectiveProto =
+        process.env.PUBLIC_PROTOCOL || (isRequestHttps(req) ? 'https' : publicProtocol || 'http');
+      return res.redirect(
+        302,
+        `${effectiveProto}://${session.slug}.${wildcardDomain}/?sb_launch=${encodeURIComponent(launchToken)}`
+      );
+    }
+    return res.redirect(302, `/r/${session.slug || session.code}/`);
+  });
+
   // 6. Protected Path-based Router Proxy (`/r/<token-or-code>/*`)
   app.all(['/r/:code', '/r/:code/*'], requireStaffPage, rawBodyParser, (req, res) => {
     const session = store.getByCodeOrSlug(req.params.code);
@@ -1313,7 +1368,9 @@ function createAppServer(options = {}) {
 
 function buildRouterUrl(req, session, { wildcardDomain, publicProtocol }) {
   if (wildcardDomain) {
-    return `${publicProtocol}://${session.slug}.${wildcardDomain}/`;
+    const effectiveProto =
+      process.env.PUBLIC_PROTOCOL || (isRequestHttps(req) ? 'https' : publicProtocol || 'http');
+    return `${effectiveProto}://${session.slug}.${wildcardDomain}/`;
   }
   const host = (req && req.get && req.get('host')) || `localhost:${process.env.PORT || 3000}`;
   const proto = isRequestHttps(req) ? 'https' : (req && req.protocol) || 'http';

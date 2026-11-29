@@ -579,7 +579,19 @@ class AuthManager {
     return info ? info.user : null;
   }
 
-  buildSessionCookie(token, { isHttps = false, wildcardDomain = '', maxAgeMs = null } = {}) {
+  shouldAttachWildcardDomain(wildcardDomain, requestHost = '') {
+    if (!wildcardDomain) return false;
+    const cleanWild = String(wildcardDomain).split(':')[0].trim().toLowerCase();
+    if (!cleanWild) return false;
+    if (!requestHost) return true;
+    const cleanReqHost = String(requestHost).split(':')[0].trim().toLowerCase();
+    return cleanReqHost === cleanWild || cleanReqHost.endsWith(`.${cleanWild}`);
+  }
+
+  buildSessionCookie(
+    token,
+    { isHttps = false, wildcardDomain = '', requestHost = '', maxAgeMs = null } = {}
+  ) {
     const effectiveMs =
       maxAgeMs !== undefined && maxAgeMs !== null && Number(maxAgeMs) > 0
         ? Number(maxAgeMs)
@@ -592,11 +604,13 @@ class AuthManager {
       `Max-Age=${Math.max(1, Math.ceil(effectiveMs / 1000))}`,
     ];
     if (isHttps) parts.push('Secure');
-    if (wildcardDomain) parts.push(`Domain=.${wildcardDomain}`);
+    if (this.shouldAttachWildcardDomain(wildcardDomain, requestHost)) {
+      parts.push(`Domain=.${String(wildcardDomain).split(':')[0].trim().toLowerCase()}`);
+    }
     return parts.join('; ');
   }
 
-  buildClearCookie({ isHttps = false, wildcardDomain = '' } = {}) {
+  buildClearCookie({ isHttps = false, wildcardDomain = '', requestHost = '' } = {}) {
     const parts = [
       `${SESSION_COOKIE_NAME}=`,
       'Path=/',
@@ -605,8 +619,67 @@ class AuthManager {
       'Max-Age=0',
     ];
     if (isHttps) parts.push('Secure');
-    if (wildcardDomain) parts.push(`Domain=.${wildcardDomain}`);
+    if (this.shouldAttachWildcardDomain(wildcardDomain, requestHost)) {
+      parts.push(`Domain=.${String(wildcardDomain).split(':')[0].trim().toLowerCase()}`);
+    }
     return parts.join('; ');
+  }
+
+  issueWildcardLaunchToken(authInfo, targetSubId) {
+    if (!authInfo || !authInfo.user || !targetSubId) {
+      throw new Error('Cannot issue launch token without session context');
+    }
+    const fullUser = this.users.find((u) => u.username === authInfo.user.username);
+    if (!fullUser || fullUser.active === false) {
+      throw new Error('User inactive');
+    }
+    const payload = {
+      type: 'wc_launch',
+      username: fullUser.username,
+      pv: computePasswordVersion(fullUser.passwordHash),
+      sid: authInfo.sid || null,
+      ttlMs: authInfo.ttlMs || this.getEffectiveSessionTtlMs(fullUser),
+      custom: Boolean(authInfo.custom),
+      sub: String(targetSubId).trim().toLowerCase(),
+      exp: Date.now() + 60 * 1000,
+    };
+    const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', this.secret).update(encoded).digest('base64url');
+    return `${encoded}.${sig}`;
+  }
+
+  verifyWildcardLaunchToken(token, expectedSubId) {
+    if (!token || typeof token !== 'string' || token.length > 2048 || !expectedSubId) return null;
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [encoded, sig] = parts;
+    const expectedSig = crypto.createHmac('sha256', this.secret).update(encoded).digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expectedBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+    try {
+      const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+      if (!payload || payload.type !== 'wc_launch' || !payload.username || !payload.exp) {
+        return null;
+      }
+      if (Date.now() > payload.exp) return null;
+      if (payload.sub !== String(expectedSubId).trim().toLowerCase()) return null;
+      if (payload.sid && this.revokedSids.has(String(payload.sid))) return null;
+      const user = this.users.find((u) => u.username === payload.username);
+      if (!user || user.active === false) return null;
+      if (payload.pv !== computePasswordVersion(user.passwordHash)) return null;
+      const ttlMs = Number(payload.ttlMs) > 0 ? Number(payload.ttlMs) : this.getEffectiveSessionTtlMs(user);
+      return {
+        user: this.toPublicUser(user),
+        sid: payload.sid || null,
+        ttlMs,
+        custom: Boolean(payload.custom),
+      };
+    } catch {
+      return null;
+    }
   }
 
   listVisibleUsers(actingUser) {

@@ -1,3 +1,3 @@
 9bd371506fa21c781ac55a22daee748f8ae1585cc54d4d3462f52bdbe141af77  My-Sundaram-v1.6.0-test-vc11.apk
 5de69f5fc68751cba3732298d5e26e51ea4597077d254b70b5ddf0222b57d084  My-Sundaram-v1.6.0-test-vc11.aab
-4fd675ce789971788ed32c1a052edc5197be8db31374a74cdc34e136879b0fcf  sundaram-relay-server-v1.6.0-test.zip
+c724309ccec6e4020ca4517fcd20c85f5fba6135d4ae0a4f4400496d681c23fb  sundaram-relay-server-v1.6.0-test.zip

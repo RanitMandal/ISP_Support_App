@@ -319,8 +319,6 @@ var ALLOWED_ROUTER_REQ_HEADERS = new Set([
   'cache-control',
   'content-type',
   'cookie',
-  'if-modified-since',
-  'if-none-match',
   'origin',
   'pragma',
   'range',
@@ -410,7 +408,7 @@ function rewriteJsSegment(jsText, prefix, alreadyPrefixed, originRe) {
   }
   out = out
     .replace(
-      /(\b(?:(?:window|self|top|parent)\.)?location(?:\.href)?\s*=\s*["'])\/(?!\/)([^"']*)/gi,
+      /(\b(?:(?:window|self|top|parent|document)\.)?location(?:\.href)?\s*=\s*["'])\/(?!\/)([^"']*)/gi,
       (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
     )
     .replace(
@@ -445,12 +443,12 @@ function rewriteHtmlSegment(htmlText, prefix, alreadyPrefixed, originRe) {
 
   // Quoted HTML attributes (including inside escaped strings if present)
   out = out.replace(
-    /(\b(?:href|src|action|background|data-src|data-url|data-href|poster)\s*=\s*["'])\/(?!\/)([^"']*)/gi,
+    /(\b(?:href|src|action|background|data-src|data-url|data-href|data-main|poster)\s*=\s*["'])\/(?!\/)([^"']*)/gi,
     (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
   );
   // Unquoted HTML attributes ONLY inside HTML tags (<tag ... attr=/path>) so JS regexes are untouched
   out = out.replace(
-    /(<[^>]*\b(?:href|src|action|background|data-src|data-url|data-href|poster)\s*=\s*)\/(?!\/)([^\s>"']*)/gi,
+    /(<[^>]*\b(?:href|src|action|background|data-src|data-url|data-href|data-main|poster)\s*=\s*)\/(?!\/)([^\s>"']*)/gi,
     (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
   );
   // <meta refresh> regardless of attribute ordering (http-equiv before or after content)
@@ -537,6 +535,29 @@ function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHead
     text = rewriteJsSegment(text, prefix, alreadyPrefixed, originRe);
   }
 
+  return Buffer.from(text, enc);
+}
+
+function sanitizeBodyForRootDomain(bodyBuffer, contentType, routerIp) {
+  const ct = String(contentType || '').toLowerCase();
+  const isHtml = ct.includes('text/html') || ct.includes('application/xhtml');
+  const isCss = ct.includes('text/css');
+  const isJs = ct.includes('javascript');
+  if (!isHtml && !isCss && !isJs) return bodyBuffer;
+
+  const enc = shouldUseLatin1Encoding(bodyBuffer, contentType) ? 'latin1' : 'utf8';
+  let text = bodyBuffer.toString(enc);
+  const originRe = routerIp ? new RegExp(`https?://${escapeRegExp(routerIp)}(:\\d+)?`, 'gi') : null;
+
+  text = text.replace(ROUTER_DEFAULT_HOSTS_RE, () => '');
+  if (originRe) {
+    text = text.replace(originRe, () => '');
+  }
+  if (isHtml) {
+    text = text
+      .replace(/<meta[^>]+http-equiv\s*=\s*["']?(?:Content-Security-Policy|X-Frame-Options)[^>]*>/gi, '')
+      .replace(/\s+integrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  }
   return Buffer.from(text, enc);
 }
 
@@ -773,7 +794,7 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
 
     const finalBody = prefix
       ? rewriteBodyForPrefix(rawBodyBuf, effectiveContentType, prefix, routerIp, req.headers)
-      : rawBodyBuf;
+      : sanitizeBodyForRootDomain(rawBodyBuf, effectiveContentType, routerIp);
 
     if (typeof store.addProxyTrace === 'function') {
       store.addProxyTrace(session, {

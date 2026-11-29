@@ -2082,4 +2082,115 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
       fs.rmSync(shortDataDir, { recursive: true, force: true });
     }
   });
+
+  it('supports cross-domain wildcard SSO launch, root-domain sanitizer, and strips stale 304 cache headers', async () => {
+    const ctx = await startTestServer({ wildcardDomain: 'rr.sundaram.test', publicProtocol: 'https' });
+    registerCleanup(ctx);
+
+    // Log in from a separate portal host (remote.sundaram.test) — cookie MUST NOT drop
+    const loginRes = await fetch(`${ctx.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Host: 'remote.sundaram.test',
+      },
+      body: JSON.stringify({ username: 'admin', password: 'sundaram@2026' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginCookieHeader = loginRes.headers.get('set-cookie') || '';
+    assert.ok(!loginCookieHeader.includes('Domain=.rr.sundaram.test'));
+    const staffCookie = loginCookieHeader.split(';')[0];
+
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+        body: JSON.stringify({ customerName: 'AC12G Wildcard' }),
+      })
+    ).json();
+
+    let forwardedHasIfNoneMatch = false;
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}&routerIp=192.168.1.1`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'http_request') {
+          if (msg.headers && (msg.headers['if-none-match'] || msg.headers['if-modified-since'])) {
+            forwardedHasIfNoneMatch = true;
+          }
+          const html = `<html><head><title>AC12G</title><meta http-equiv="Content-Security-Policy" content="default-src 'self'"><script src="http://mwlogin.net/web-static/common.js"></script></head><body>OK</body></html>`;
+          phoneWs.send(
+            JSON.stringify({
+              type: 'http_response',
+              reqId: msg.reqId,
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+              bodyBase64: Buffer.from(html).toString('base64'),
+            })
+          );
+        }
+      });
+    });
+
+    // Launch via /panel/launch/:slug -> redirects to https://rx-....rr.sundaram.test/?sb_launch=...
+    const launchRes = await fetch(`${ctx.baseUrl}/panel/launch/${created.slug}`, {
+      headers: { Cookie: staffCookie, Host: 'remote.sundaram.test' },
+      redirect: 'manual',
+    });
+    assert.equal(launchRes.status, 302);
+    const launchLoc = launchRes.headers.get('location') || '';
+    assert.ok(launchLoc.startsWith(`https://${created.slug}.rr.sundaram.test/?sb_launch=`));
+
+    const parsedLaunch = new URL(launchLoc);
+    const ssoRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: ctx.port,
+          path: `${parsedLaunch.pathname}${parsedLaunch.search}`,
+          method: 'GET',
+          headers: { Host: parsedLaunch.host },
+        },
+        (res) => resolve({ status: res.statusCode, headers: res.headers })
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(ssoRes.status, 302);
+    assert.equal(ssoRes.headers.location, '/');
+    const subCookie = (Array.isArray(ssoRes.headers['set-cookie']) ? ssoRes.headers['set-cookie'][0] : ssoRes.headers['set-cookie']).split(';')[0];
+
+    // Fetch / on wildcard subdomain with stale If-None-Match header
+    const wildRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: ctx.port,
+          path: '/',
+          method: 'GET',
+          headers: {
+            Host: parsedLaunch.host,
+            Cookie: subCookie,
+            'If-None-Match': '"old-etag"',
+          },
+        },
+        (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => (body += c));
+          res.on('end', () => resolve({ status: res.statusCode, body }));
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(wildRes.status, 200);
+    assert.equal(forwardedHasIfNoneMatch, false);
+    assert.ok(!/Content-Security-Policy/i.test(wildRes.body));
+    assert.ok(wildRes.body.includes('src="/web-static/common.js"'));
+    assert.ok(!wildRes.body.includes('mwlogin.net'));
+
+    phoneWs.close();
+  });
 });
