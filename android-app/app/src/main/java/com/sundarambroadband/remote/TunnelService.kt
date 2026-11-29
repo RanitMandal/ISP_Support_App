@@ -27,6 +27,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
@@ -469,7 +471,9 @@ class TunnelService : Service() {
                 reqBuilder.method(method, null)
             }
 
-            val builtRequest = reqBuilder.build()
+            val builtRequest = reqBuilder
+                .header("Connection", "close")
+                .build()
             client.newCall(builtRequest).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     sendErrorResponse(ws, reqId, 502, "Router unreachable ($lockedRouterIp)")
@@ -606,12 +610,18 @@ class TunnelService : Service() {
         scheme: String,
         expectedHost: String
     ): OkHttpClient {
+        val routerDispatcher = Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 4
+        }
         val builder = OkHttpClient.Builder()
             .socketFactory(wifiNet.socketFactory)
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+            .dispatcher(routerDispatcher)
             .followRedirects(false)
             .followSslRedirects(false)
             .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
 
         if (scheme == "https" && NetworkUtils.isPrivateLanIp(expectedHost)) {
             val defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {

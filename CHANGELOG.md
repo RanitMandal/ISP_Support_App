@@ -39,9 +39,9 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 **Git Branch:** `testing` · **Tag:** `v1.6.0-test` · **Android:** `v1.6.0` (`versionCode 11`) · **Server:** `v1.0.0`
 
 **Testing / Beta Downloads:**
-- Android Signed APK: [`My-Sundaram-v1.6.0-test-vc11.apk`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) (`2,531,766` bytes)
-- Google Play Bundle AAB: [`My-Sundaram-v1.6.0-test-vc11.aab`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) (`3,409,699` bytes)
-- Relay Server Update ZIP: [`sundaram-relay-server-v1.6.0-test.zip`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) (`427,941` bytes)
+- Android Signed APK: [`My-Sundaram-v1.6.0-test-vc11.apk`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) (`2,532,114` bytes)
+- Google Play Bundle AAB: [`My-Sundaram-v1.6.0-test-vc11.aab`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) (`3,410,419` bytes)
+- Relay Server Update ZIP: [`sundaram-relay-server-v1.6.0-test.zip`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) (`431,098` bytes)
 - SHA-256 Checksums: [`releases/v1.6.0-test/SHA256SUMS.txt`](./releases/v1.6.0-test/SHA256SUMS.txt)
 - Screenshots: [`screenshots/v1.6.0-test/`](./screenshots/v1.6.0-test/) (App + Server Web Panel)
 
@@ -64,6 +64,14 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 - Updated `APP_LATEST_VERSION_CODE` (`11`) and `APP_LATEST_VERSION_NAME` (`'1.6.0'`) defaults in [`server/src/index.js`](./server/src/index.js).
 - Tightened `isSafeProxyTargetPath()` in [`server/src/proxyHandler.js`](./server/src/proxyHandler.js) and `sanitizeHttpsUrl()` / `NetworkUtils.isSafeHttpsUrl()` to block URL `user@host` credential spoofing and path traversal.
 
+### Fixed
+- **Mercusys (`AC12G`) & TP-Link Blank White Screen / Asset Loading Fixes:**
+  - Upgraded [`server/src/proxyHandler.js`](./server/src/proxyHandler.js) to split HTML and `<script>` blocks via `rewriteHtmlSegment()` and `rewriteJsSegment()` (preventing unquoted HTML attribute regexes from corrupting inline JS regex literals, stripping `<meta http-equiv="Content-Security-Policy|X-Frame-Options">` and SRI `integrity="..."`, rewriting reverse-ordered `<meta content="..." http-equiv="refresh">`, inferring MIME types via `inferContentType()` for extension assets when `Content-Type` is missing/`octet-stream`/`text/plain`, stripping `x-content-type-options: nosniff`, and rewriting `ROUTER_DEFAULT_HOSTS_RE` such as `mwlogin.net`/`tplinkwifi.net`, `/web-static/...`, `{ url: "/" }`, and `location*` assignments).
+  - Upgraded injected `__sbClientShim` to rewrite `ROUTER_DEFAULT_HOSTS_RE`, `outerHTML`, `data-url`/`data-href`, and CSS `url(/...)` in `rewriteHtmlFragment()`, using `routerScheme`/`routerPort` for upstream `Origin`/`Referer` headers, and added `Mercusys` to `detectRouterVendor()`.
+  - Updated `app.get('/')` with `resolveFallbackSession()` in [`server/src/index.js`](./server/src/index.js) to pass `GET /` to fallback router proxying whenever an active session context exists (`Referer: .../r/<code>` or `sb_active_code` cookie).
+  - Restricted `"Opened your router's admin page"` on `/` / `index.html` / `index.htm` in [`server/src/activityDetector.js`](./server/src/activityDetector.js) to `GET` requests so `POST /?code=...` Mercusys API traffic does not spam the activity log.
+  - Configured `wifiClient` in `TunnelService.buildWifiClientForTarget()` ([`TunnelService.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/TunnelService.kt)) with `ConnectionPool(0, 1, TimeUnit.MILLISECONDS)`, `Dispatcher` (`maxRequests = 32`, `maxRequestsPerHost = 4`), `readTimeout = 18s`, and forced `Connection: close` in `forwardHttpToRouter()` so single-threaded embedded router `httpd` servers do not stall on reused sockets.
+
 ### Upgraded
 - Bumped Android app to **`v1.6.0` (`versionCode 11`)** in [`android-app/app/build.gradle.kts`](./android-app/app/build.gradle.kts).
 
@@ -71,8 +79,8 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 - Custom self-signed TLS trust for LAN HTTPS routers (`https://192.168.x.x`) in `TunnelService.buildWifiClientForTarget()` is strictly restricted to the Wi-Fi socket factory, explicit `expectedHost` hostname match, and `NetworkUtils.isPrivateLanIp()` verification; relay server communication via `EndpointVault` continues enforcing system certificate validation and DoH isolation.
 
 ### Verified
-- `server`: `npm test` (`16/16` passing integration & security tests) + `npm run security-check` (`SECURITY_CHECK_OK`).
-- `android-app`: `:app:testDebugUnitTest` (`7/7` passing unit tests in `SecurityAndNetworkTest`), `:app:lintVitalRelease`, `:app:minifyReleaseWithR8`, signed `:app:bundleRelease`, and signed `:app:assembleRelease`.
+- `server`: `npm test` (`17/17` passing integration & security tests, including Mercusys `AC12G` & TP-Link SPA/frameset regression suite) + `npm run security-check` (`SECURITY_CHECK_OK`).
+- `android-app`: `:app:testDebugUnitTest` (`7/7` passing unit tests in `SecurityAndNetworkTest`), `:app:bundleRelease`, and `:app:assembleRelease`.
 
 ---
 

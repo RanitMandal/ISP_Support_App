@@ -1034,6 +1034,21 @@ function createAppServer(options = {}) {
     });
   });
 
+  function resolveFallbackSession(req, user) {
+    if (!user) return null;
+    const referer = req.headers.referer || '';
+    if (referer.includes('/panel')) return null;
+    const refMatch = referer.match(/\/r\/(\d{6}|rx-[a-f0-9]+)/i);
+    const cookieCode = parseCookieValue(req.headers.cookie, 'sb_active_code');
+    const code = (refMatch && refMatch[1]) || cookieCode;
+    if (!code) return null;
+    const session = store.getByCodeOrSlug(code);
+    if (!session || session.status !== 'connected' || !canAccessSession(user, session)) {
+      return null;
+    }
+    return session;
+  }
+
   // 7. Serve ISP Technician Dashboard UI & Privacy Policy
   const publicDir = path.join(__dirname, '..', 'public');
   app.get(['/privacy', '/privacy.html'], (_req, res) => {
@@ -1042,7 +1057,13 @@ function createAppServer(options = {}) {
   app.get(['/panel/login', '/panel/login.html'], (_req, res) => {
     res.sendFile(path.join(publicDir, 'login.html'));
   });
-  app.get(['/', '/panel', '/panel/', '/panel/index.html', '/panel/remote'], requireStaffPage, (_req, res) => {
+  app.get('/', requireStaffPage, (req, res, next) => {
+    if (resolveFallbackSession(req, req.staffUser)) {
+      return next();
+    }
+    return res.sendFile(path.join(publicDir, 'index.html'));
+  });
+  app.get(['/panel', '/panel/', '/panel/index.html', '/panel/remote'], requireStaffPage, (_req, res) => {
     res.sendFile(path.join(publicDir, 'index.html'));
   });
   app.use('/panel', express.static(publicDir, { index: false }));
@@ -1050,19 +1071,8 @@ function createAppServer(options = {}) {
   // 8. Protected Fallback Catcher
   app.use(rawBodyParser, (req, res, next) => {
     const user = getStaffUser(req);
-    if (!user) return next();
-
-    const referer = req.headers.referer || '';
-    if (referer.includes('/panel')) return next();
-    const refMatch = referer.match(/\/r\/(\d{6}|rx-[a-f0-9]+)/i);
-    const cookieCode = parseCookieValue(req.headers.cookie, 'sb_active_code');
-    const code = (refMatch && refMatch[1]) || cookieCode;
-    if (!code) return next();
-
-    const session = store.getByCodeOrSlug(code);
-    if (!session || session.status !== 'connected' || !canAccessSession(user, session)) {
-      return next();
-    }
+    const session = resolveFallbackSession(req, user);
+    if (!session) return next();
 
     const dest = String(req.headers['sec-fetch-dest'] || '').toLowerCase();
     if (req.method === 'GET' && dest === 'document' && !req.originalUrl.startsWith(`/r/${session.code}`)) {

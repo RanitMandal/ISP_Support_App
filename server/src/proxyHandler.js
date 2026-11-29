@@ -15,8 +15,45 @@ const HOP_BY_HOP_HEADERS = new Set([
   'accept-encoding',
   'content-security-policy',
   'content-security-policy-report-only',
+  'x-content-type-options',
   'x-frame-options',
 ]);
+
+const ROUTER_DEFAULT_HOSTS_RE =
+  /https?:\/\/(?:mwlogin\.net|tplinkwifi\.net|tplinklogin\.net|tplinkmodem\.net|tplinkextender\.net|tplinkrepeater\.net|tendawifi\.com|dlinkrouter\.local|router\.asus\.com|miwifi\.com)(?::\d+)?/gi;
+
+const MIME_BY_EXT = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.asp': 'text/html; charset=utf-8',
+  '.shtml': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+};
+
+function inferContentType(targetPath, rawContentType) {
+  const ct = String(rawContentType || '').trim();
+  const cleanPath = String(targetPath || '').split('?')[0].toLowerCase();
+  const dot = cleanPath.lastIndexOf('.');
+  const ext = dot >= 0 ? cleanPath.slice(dot) : '';
+  const inferred = MIME_BY_EXT[ext] || '';
+  if (!ct || /^application\/octet-stream\b/i.test(ct)) {
+    return inferred || ct;
+  }
+  if ((ext === '.js' || ext === '.css') && /^text\/plain\b/i.test(ct)) {
+    return inferred;
+  }
+  return ct;
+}
 
 /**
  * Extracts a session identifier from a wildcard subdomain host such as:
@@ -52,26 +89,54 @@ function extractSubdomainSessionId(hostHeader, wildcardDomain) {
  */
 function __sbClientShim(PREFIX) {
   var prefixBody = PREFIX.slice(1);
+  var DEFAULT_HOST_URL_RE =
+    /^https?:\/\/(?:mwlogin\.net|tplinkwifi\.net|tplinklogin\.net|tplinkmodem\.net|tplinkextender\.net|tplinkrepeater\.net|tendawifi\.com|dlinkrouter\.local|router\.asus\.com|miwifi\.com|192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?::\d+)?(\/.*)?$/i;
+
   function isAlreadyPrefixed(rest) {
     return rest === prefixBody || rest.indexOf(prefixBody + '/') === 0;
   }
+  function addPrefix(relPath) {
+    if (!relPath || relPath.charAt(0) !== '/' || relPath.indexOf('//') === 0) return relPath;
+    if (relPath === PREFIX || relPath.indexOf(PREFIX + '/') === 0) return relPath;
+    return PREFIX + relPath;
+  }
   function rewriteUrl(u) {
     if (typeof u !== 'string') return u;
-    if (u.startsWith('/') && !u.startsWith('//') && !u.startsWith(PREFIX + '/') && u !== PREFIX) {
-      return PREFIX + u;
+    var s = u.trim();
+    if (!s || /^(?:data:|blob:|javascript:|mailto:|tel:|about:|#)/i.test(s)) return u;
+    if (s.charAt(0) === '/' && s.charAt(1) !== '/') {
+      return addPrefix(s);
+    }
+    try {
+      var curOrigin = window.location.origin;
+      var curHost = window.location.host;
+      if (s.indexOf(curOrigin + '/') === 0 || s === curOrigin) {
+        return curOrigin + addPrefix(s.slice(curOrigin.length) || '/');
+      }
+      if (s.indexOf('//' + curHost + '/') === 0) {
+        return '//' + curHost + addPrefix(s.slice(2 + curHost.length) || '/');
+      }
+    } catch (e) {}
+    var m = s.match(DEFAULT_HOST_URL_RE);
+    if (m) {
+      return addPrefix(m[1] || '/');
     }
     return u;
   }
   function rewriteHtmlFragment(html) {
     if (typeof html !== 'string' || html.indexOf('/') === -1) return html;
     return html
-      .replace(/(\b(?:href|src|action|background|data-src|poster)\s*=\s*["'])\/(?!\/)([^"']*)/gi, function(m, p1, rest) {
+      .replace(/(\b(?:href|src|action|background|data-src|data-url|data-href|poster)\s*=\s*\\?["'])\/(?!\/)([^"'\\]*)/gi, function(m, p1, rest) {
         if (isAlreadyPrefixed(rest)) return m;
         return p1 + PREFIX + '/' + rest;
       })
-      .replace(/(\b(?:href|src|action|background|data-src|poster)\s*=\s*)\/(?!\/)([^\s>"']*)/gi, function(m, p1, rest) {
+      .replace(/(<[^>]*\b(?:href|src|action|background|data-src|data-url|data-href|poster)\s*=\s*)\/(?!\/)([^\s>"']*)/gi, function(m, p1, rest) {
         if (isAlreadyPrefixed(rest)) return m;
         return p1 + PREFIX + '/' + rest;
+      })
+      .replace(/url\(\s*(['"]?)\/(?!\/)([^)'"\s]*)/gi, function(m, q, rest) {
+        if (isAlreadyPrefixed(rest)) return m;
+        return 'url(' + q + PREFIX + '/' + rest;
       });
   }
 
@@ -82,17 +147,13 @@ function __sbClientShim(PREFIX) {
         return origFetch(rewriteUrl(input), init);
       }
       if (input instanceof URL) {
-        return origFetch(rewriteUrl(input.pathname + input.search + input.hash), init);
+        return origFetch(rewriteUrl(input.href), init);
       }
       if (input && typeof Request !== 'undefined' && input instanceof Request) {
         try {
-          var u = new URL(input.url);
-          if (u.origin === window.location.origin) {
-            var rel = u.pathname + u.search + u.hash;
-            var nextUrl = rewriteUrl(rel);
-            if (nextUrl !== rel) {
-              return origFetch(new Request(nextUrl, input), init);
-            }
+          var nextUrl = rewriteUrl(input.url);
+          if (nextUrl !== input.url) {
+            return origFetch(new Request(nextUrl, input), init);
           }
         } catch (e) {}
       }
@@ -104,7 +165,8 @@ function __sbClientShim(PREFIX) {
     var origOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function(method, url) {
       var args = Array.prototype.slice.call(arguments);
-      args[1] = rewriteUrl(url);
+      if (url instanceof URL) args[1] = rewriteUrl(url.href);
+      else args[1] = rewriteUrl(url);
       return origOpen.apply(this, args);
     };
   }
@@ -123,11 +185,11 @@ function __sbClientShim(PREFIX) {
     };
   }
 
-  var URL_ATTRS = { src: 1, href: 1, action: 1, background: 1, 'data-src': 1, poster: 1 };
+  var URL_ATTRS = { src: 1, href: 1, action: 1, background: 1, 'data-src': 1, 'data-url': 1, 'data-href': 1, poster: 1 };
   if (Element.prototype.setAttribute) {
     var origSetAttr = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function(name, value) {
-      if (name && URL_ATTRS[String(name).toLowerCase()]) {
+      if (name && URL_ATTRS[String(name).toLowerCase()] && value !== null && value !== undefined) {
         value = rewriteUrl(String(value));
       }
       return origSetAttr.call(this, name, value);
@@ -136,44 +198,54 @@ function __sbClientShim(PREFIX) {
 
   function hookProp(Proto, prop) {
     if (!Proto) return;
-    var desc = Object.getOwnPropertyDescriptor(Proto, prop);
-    if (!desc || !desc.set || !desc.get) return;
-    Object.defineProperty(Proto, prop, {
-      configurable: true,
-      enumerable: desc.enumerable,
-      get: function() { return desc.get.call(this); },
-      set: function(v) { return desc.set.call(this, rewriteUrl(v)); }
-    });
+    try {
+      var desc = Object.getOwnPropertyDescriptor(Proto, prop);
+      if (!desc || !desc.set || !desc.get || !desc.configurable) return;
+      Object.defineProperty(Proto, prop, {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get: function() { return desc.get.call(this); },
+        set: function(v) { return desc.set.call(this, rewriteUrl(v)); }
+      });
+    } catch (e) {}
   }
   hookProp(window.HTMLScriptElement && HTMLScriptElement.prototype, 'src');
   hookProp(window.HTMLImageElement && HTMLImageElement.prototype, 'src');
   hookProp(window.HTMLIFrameElement && HTMLIFrameElement.prototype, 'src');
   hookProp(window.HTMLFrameElement && HTMLFrameElement.prototype, 'src');
   hookProp(window.HTMLSourceElement && HTMLSourceElement.prototype, 'src');
+  hookProp(window.HTMLEmbedElement && HTMLEmbedElement.prototype, 'src');
   hookProp(window.HTMLLinkElement && HTMLLinkElement.prototype, 'href');
   hookProp(window.HTMLAnchorElement && HTMLAnchorElement.prototype, 'href');
+  hookProp(window.HTMLAreaElement && HTMLAreaElement.prototype, 'href');
   hookProp(window.HTMLFormElement && HTMLFormElement.prototype, 'action');
 
-  var origWrite = document.write.bind(document);
-  document.write = function() {
-    var args = Array.prototype.map.call(arguments, rewriteHtmlFragment);
-    return origWrite.apply(document, args);
-  };
-  var origWriteln = document.writeln.bind(document);
-  document.writeln = function() {
-    var args = Array.prototype.map.call(arguments, rewriteHtmlFragment);
-    return origWriteln.apply(document, args);
-  };
+  try {
+    var origWrite = document.write.bind(document);
+    document.write = function() {
+      var args = Array.prototype.map.call(arguments, rewriteHtmlFragment);
+      return origWrite.apply(document, args);
+    };
+    var origWriteln = document.writeln.bind(document);
+    document.writeln = function() {
+      var args = Array.prototype.map.call(arguments, rewriteHtmlFragment);
+      return origWriteln.apply(document, args);
+    };
+  } catch (e) {}
 
-  var innerDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
-  if (innerDesc && innerDesc.set && innerDesc.get) {
-    Object.defineProperty(Element.prototype, 'innerHTML', {
-      configurable: true,
-      enumerable: innerDesc.enumerable,
-      get: function() { return innerDesc.get.call(this); },
-      set: function(v) { return innerDesc.set.call(this, rewriteHtmlFragment(v)); }
-    });
-  }
+  ['innerHTML', 'outerHTML'].forEach(function(propName) {
+    try {
+      var htmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, propName);
+      if (htmlDesc && htmlDesc.set && htmlDesc.get && htmlDesc.configurable) {
+        Object.defineProperty(Element.prototype, propName, {
+          configurable: true,
+          enumerable: htmlDesc.enumerable,
+          get: function() { return htmlDesc.get.call(this); },
+          set: function(v) { return htmlDesc.set.call(this, rewriteHtmlFragment(v)); }
+        });
+      }
+    } catch (e) {}
+  });
   if (Element.prototype.insertAdjacentHTML) {
     var origInsert = Element.prototype.insertAdjacentHTML;
     Element.prototype.insertAdjacentHTML = function(pos, html) {
@@ -182,14 +254,16 @@ function __sbClientShim(PREFIX) {
   }
 
   if (window.history) {
-    var origPush = history.pushState.bind(history);
-    history.pushState = function(state, title, url) {
-      return origPush(state, title, url ? rewriteUrl(String(url)) : url);
-    };
-    var origReplace = history.replaceState.bind(history);
-    history.replaceState = function(state, title, url) {
-      return origReplace(state, title, url ? rewriteUrl(String(url)) : url);
-    };
+    try {
+      var origPush = history.pushState.bind(history);
+      history.pushState = function(state, title, url) {
+        return origPush(state, title, url ? rewriteUrl(String(url)) : url);
+      };
+      var origReplace = history.replaceState.bind(history);
+      history.replaceState = function(state, title, url) {
+        return origReplace(state, title, url ? rewriteUrl(String(url)) : url);
+      };
+    } catch (e) {}
   }
 
   document.addEventListener('submit', function(e) {
@@ -269,9 +343,10 @@ function detectRouterVendor({ targetPath = '', contentType = '', bodyBuffer = nu
   const combined = `${pathLower}\n${serverHdr}\n${sample}`;
 
   if (/gx\s*titanium|gx\s*group|\/boaform\/|\/cgi-bin\/login\.asp/i.test(combined)) return 'GX / Realtek ONT';
+  if (/mercusys|mwlogin|ac12g|mw3\d{2}r|mr\d{2}g/i.test(combined)) return 'Mercusys';
   if (/syrotech/i.test(combined)) return 'Syrotech ONT';
   if (/netlink/i.test(combined)) return 'Netlink ONT';
-  if (/tp-link|tplink|\/userRpm\//i.test(combined)) return 'TP-Link';
+  if (/tp-link|tplink|tplinkwifi|\/userRpm\//i.test(combined)) return 'TP-Link';
   if (/tenda|\/goform\/getstatus/i.test(combined)) return 'Tenda';
   if (/d-link|dlink/i.test(combined)) return 'D-Link';
   if (/huawei|hg8\d+|eg8\d+/i.test(combined)) return 'Huawei ONT';
@@ -296,6 +371,68 @@ function buildPrefixShimScript(prefix) {
   return `<script data-sb-shim="1">(${__sbClientShim.toString()})(${JSON.stringify(prefix)});</script>`;
 }
 
+function rewriteJsSegment(jsText, prefix, alreadyPrefixed, originRe) {
+  let out = jsText.replace(ROUTER_DEFAULT_HOSTS_RE, () => prefix);
+  if (originRe) {
+    out = out.replace(originRe, () => prefix);
+  }
+  out = out
+    .replace(
+      /(\b(?:(?:window|self|top|parent)\.)?location(?:\.href)?\s*=\s*["'])\/(?!\/)([^"']*)/gi,
+      (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
+    )
+    .replace(
+      /(\blocation\.(?:replace|assign)\(\s*["'])\/(?!\/)([^"']*)/gi,
+      (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
+    )
+    .replace(
+      /(["'])\/(?=(?:web-static|webpages|common|userRpm|cgi-bin|boaform|data|themes|locale|images|img|css|js|style|scripts|lib|assets|login|index|main|pc|mobile|api|goform|action|sys|frame|public|dist|frame\.htm|\?))([^"']*)/gi,
+      (m, q, rest) => (alreadyPrefixed(rest) ? m : `${q}${prefix}/${rest}`)
+    )
+    .replace(
+      /(\b(?:url|baseUrl|basePath|rootPath|rootUrl|cgiUrl|actionUrl)\s*[:=]\s*["'])\/(["'])/gi,
+      `$1${prefix}/$2`
+    );
+  return out;
+}
+
+function rewriteHtmlSegment(htmlText, prefix, alreadyPrefixed, originRe) {
+  let out = htmlText.replace(ROUTER_DEFAULT_HOSTS_RE, () => prefix);
+  if (originRe) {
+    out = out.replace(originRe, () => prefix);
+  }
+  // Remove meta CSP/X-Frame-Options & Subresource Integrity that could block injected shim or rewritten URLs
+  out = out
+    .replace(/<meta[^>]+http-equiv\s*=\s*["']?(?:Content-Security-Policy|X-Frame-Options)[^>]*>/gi, '')
+    .replace(/\s+integrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+
+  // Quoted HTML attributes (including inside escaped strings if present)
+  out = out.replace(
+    /(\b(?:href|src|action|background|data-src|data-url|data-href|poster)\s*=\s*["'])\/(?!\/)([^"']*)/gi,
+    (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
+  );
+  // Unquoted HTML attributes ONLY inside HTML tags (<tag ... attr=/path>) so JS regexes are untouched
+  out = out.replace(
+    /(<[^>]*\b(?:href|src|action|background|data-src|data-url|data-href|poster)\s*=\s*)\/(?!\/)([^\s>"']*)/gi,
+    (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
+  );
+  // <meta refresh> regardless of attribute ordering (http-equiv before or after content)
+  out = out.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, (metaTag) =>
+    metaTag.replace(/(url\s*=\s*["']?)\/(?!\/)([^"'>\s;]*)/gi, (m, p1, rest) =>
+      alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`
+    )
+  );
+  // Inline CSS url(/...) and @import "/..."
+  out = out
+    .replace(/url\(\s*(['"]?)\/(?!\/)([^)'"\s]*)/gi, (m, q, rest) =>
+      alreadyPrefixed(rest) ? m : `url(${q}${prefix}/${rest}`
+    )
+    .replace(/(@import\s+["'])\/(?!\/)([^"']*)/gi, (m, p1, rest) =>
+      alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`
+    );
+  return out;
+}
+
 function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHeaders = null) {
   const ct = String(contentType || '').toLowerCase();
   const isHtml = ct.includes('text/html') || ct.includes('application/xhtml');
@@ -310,33 +447,22 @@ function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHead
   let text = bodyBuffer.toString(enc);
   const prefixNoSlash = prefix.slice(1);
   const alreadyPrefixed = (rest) => rest === prefixNoSlash || rest.startsWith(`${prefixNoSlash}/`);
-
-  if (routerIp) {
-    const originRe = new RegExp(`https?://${escapeRegExp(routerIp)}(:\\d+)?`, 'gi');
-    text = text.replace(originRe, () => prefix);
-  }
+  const originRe = routerIp ? new RegExp(`https?://${escapeRegExp(routerIp)}(:\\d+)?`, 'gi') : null;
 
   if (isHtml) {
-    // Quoted attributes: href="/...", src="/...", action="/...", background="/...", data-src="/..."
-    text = text.replace(
-      /(\b(?:href|src|action|background|data-src|poster)\s*=\s*["'])\/(?!\/)([^"']*)/gi,
-      (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
-    );
-    // Unquoted attributes common in embedded routers: src=/js/menu.js
-    text = text.replace(
-      /(\b(?:href|src|action|background|data-src|poster)\s*=\s*)\/(?!\/)([^\s>"']*)/gi,
-      (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
-    );
-    // <meta http-equiv="refresh" content="0;url=/login.html">
-    text = text.replace(
-      /(<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+url\s*=\s*["']?)\/(?!\/)([^"'>\s]*)/gi,
-      (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
-    );
-    // Inline <style> or style="..." url(/...)
-    text = text.replace(
-      /url\(\s*(['"]?)\/(?!\/)([^)'"\s]*)/gi,
-      (m, q, rest) => (alreadyPrefixed(rest) ? m : `url(${q}${prefix}/${rest}`)
-    );
+    // Process HTML markup and inline <script> bodies separately so JS regex literals aren't corrupted
+    const parts = text.split(/(<script\b[^>]*>[\s\S]*?<\/script>)/gi);
+    text = parts
+      .map((chunk) => {
+        const scriptMatch = chunk.match(/^(<script\b[^>]*>)([\s\S]*?)(<\/script>)$/i);
+        if (scriptMatch) {
+          const openTag = rewriteHtmlSegment(scriptMatch[1], prefix, alreadyPrefixed, originRe);
+          const jsBody = rewriteJsSegment(scriptMatch[2], prefix, alreadyPrefixed, originRe);
+          return `${openTag}${jsBody}${scriptMatch[3]}`;
+        }
+        return rewriteHtmlSegment(chunk, prefix, alreadyPrefixed, originRe);
+      })
+      .join('');
 
     const secFetchDest = String((reqHeaders && reqHeaders['sec-fetch-dest']) || '').toLowerCase();
     const isXhr =
@@ -355,10 +481,17 @@ function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHead
       }
     }
   } else if (isCss) {
-    text = text.replace(
-      /url\(\s*(['"]?)\/(?!\/)([^)'"\s]*)/gi,
-      (m, q, rest) => (alreadyPrefixed(rest) ? m : `url(${q}${prefix}/${rest}`)
-    );
+    text = text.replace(ROUTER_DEFAULT_HOSTS_RE, () => prefix);
+    if (originRe) text = text.replace(originRe, () => prefix);
+    text = text
+      .replace(/url\(\s*(['"]?)\/(?!\/)([^)'"\s]*)/gi, (m, q, rest) =>
+        alreadyPrefixed(rest) ? m : `url(${q}${prefix}/${rest}`
+      )
+      .replace(/(@import\s+["'])\/(?!\/)([^"']*)/gi, (m, p1, rest) =>
+        alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`
+      );
+  } else if (isJs) {
+    text = rewriteJsSegment(text, prefix, alreadyPrefixed, originRe);
   }
 
   return Buffer.from(text, enc);
@@ -367,9 +500,12 @@ function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHead
 function rewriteHeaderValue(value, { routerIp, publicOrigin, prefix }) {
   if (!value) return value;
   let out = String(value);
-  if (routerIp && publicOrigin) {
-    const originRe = new RegExp(`https?://${escapeRegExp(routerIp)}(:\\d+)?`, 'gi');
-    out = out.replace(originRe, `${publicOrigin}${prefix}`);
+  if (publicOrigin) {
+    out = out.replace(ROUTER_DEFAULT_HOSTS_RE, `${publicOrigin}${prefix}`);
+    if (routerIp) {
+      const originRe = new RegExp(`https?://${escapeRegExp(routerIp)}(:\\d+)?`, 'gi');
+      out = out.replace(originRe, `${publicOrigin}${prefix}`);
+    }
   }
   if (prefix && out.startsWith('/') && !out.startsWith('//') && !out.startsWith(`${prefix}/`) && out !== prefix) {
     out = `${prefix}${out}`;
@@ -404,17 +540,17 @@ function rewriteSetCookie(rawCookie, { isHttps, prefix }) {
   });
 }
 
-function buildRouterReferer(rawReferer, routerIp, prefix) {
-  if (!rawReferer) return `http://${routerIp}/`;
+function buildRouterReferer(rawReferer, routerBaseUrl, prefix) {
+  if (!rawReferer) return `${routerBaseUrl}/`;
   try {
     const u = new URL(rawReferer);
     let pathPart = u.pathname + u.search;
     if (prefix && pathPart.startsWith(prefix)) {
       pathPart = pathPart.slice(prefix.length) || '/';
     }
-    return `http://${routerIp}${pathPart}`;
+    return `${routerBaseUrl}${pathPart}`;
   } catch {
-    return `http://${routerIp}/`;
+    return `${routerBaseUrl}/`;
   }
 }
 
@@ -463,6 +599,10 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
   }
 
   const routerIp = session.phoneMeta.routerIp || '192.168.0.1';
+  const routerScheme = session.phoneMeta.routerScheme === 'https' ? 'https' : 'http';
+  const routerPort = Number(session.phoneMeta.routerPort || (routerScheme === 'https' ? 443 : 80));
+  const showPort = (routerScheme === 'https' && routerPort !== 443) || (routerScheme !== 'https' && routerPort !== 80);
+  const routerBaseUrl = `${routerScheme}://${routerIp}${showPort ? `:${routerPort}` : ''}`;
   const publicOrigin = `${req.protocol}://${req.get('host')}`;
   const isHttps = req.protocol === 'https';
 
@@ -472,9 +612,9 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
     if (HOP_BY_HOP_HEADERS.has(lower)) continue;
     if (!ALLOWED_ROUTER_REQ_HEADERS.has(lower)) continue;
     if (lower === 'origin') {
-      cleanHeaders[k] = `http://${routerIp}`;
+      cleanHeaders[k] = routerBaseUrl;
     } else if (lower === 'referer') {
-      cleanHeaders[k] = buildRouterReferer(String(v), routerIp, prefix);
+      cleanHeaders[k] = buildRouterReferer(String(v), routerBaseUrl, prefix);
     } else if (lower === 'cookie') {
       const filtered = filterRouterCookies(Array.isArray(v) ? v.join('; ') : v);
       if (filtered) cleanHeaders[k] = filtered;
@@ -558,10 +698,15 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
       res.setHeader('Set-Cookie', collectedCookies);
     }
 
+    const effectiveContentType = inferContentType(targetPath, contentType);
+    if (effectiveContentType && effectiveContentType !== contentType) {
+      res.setHeader('content-type', effectiveContentType);
+    }
+
     if (session.phoneMeta && !session.phoneMeta.routerBrand) {
       const detectedBrand = detectRouterVendor({
         targetPath,
-        contentType,
+        contentType: effectiveContentType,
         bodyBuffer: rawBodyBuf,
         headers: routerRes.headers,
       });
@@ -571,7 +716,7 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
     }
 
     const finalBody = prefix
-      ? rewriteBodyForPrefix(rawBodyBuf, contentType, prefix, routerIp, req.headers)
+      ? rewriteBodyForPrefix(rawBodyBuf, effectiveContentType, prefix, routerIp, req.headers)
       : rawBodyBuf;
 
     res.send(finalBody);

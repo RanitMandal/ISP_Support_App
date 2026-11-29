@@ -1686,4 +1686,156 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
     }
     assert.equal(gotReport429, true);
   });
+
+  it('supports Mercusys AC12G & TP-Link SPA/frameset routers without blank white screens', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const superCookie = await loginAsStaff(ctx.baseUrl);
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: superCookie },
+        body: JSON.stringify({ customerName: 'Mercusys AC12G Home' }),
+      })
+    ).json();
+
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}&routerIp=192.168.1.1`);
+    const seenPaths = [];
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'http_request') {
+          seenPaths.push(`${msg.method} ${msg.path}`);
+          if (msg.path === '/' && msg.method === 'GET') {
+            const html = `<!DOCTYPE html><html><head>
+              <title>AC12G</title>
+              <meta http-equiv="Content-Security-Policy" content="default-src 'self'">
+              <meta content="0;url=/webpages/index.html" http-equiv="refresh">
+              <script src="/web-static/su.js" integrity="sha256-deadbeef"></script>
+              <script>
+                var check = { src: /^http/ };
+                var u = "http://mwlogin.net/web-static/app.js";
+                $.ajax({ url: "/" });
+                location.href = "/login.htm";
+              </script>
+            </head><body>MERCUSYS AC12G</body></html>`;
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'text/html' },
+                bodyBase64: Buffer.from(html).toString('base64'),
+              })
+            );
+          } else if (msg.path === '/web-static/su.js') {
+            const js = `var next="http://tplinkwifi.net/userRpm/MenuRpm.htm";var cfg="/web-static/lang.json";var api={url:"/"};`;
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'x-content-type-options': 'nosniff' },
+                bodyBase64: Buffer.from(js).toString('base64'),
+              })
+            );
+          } else if (msg.path === '/redir') {
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 302,
+                headers: { location: 'http://mwlogin.net/webpages/login.html' },
+                bodyBase64: '',
+              })
+            );
+          } else {
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+                bodyBase64: Buffer.from(JSON.stringify({ ok: true, path: msg.path })).toString('base64'),
+              })
+            );
+          }
+        }
+      });
+    });
+
+    // 1. HTML document rewrite preserves inline regex literals, strips CSP/SRI, rewrites meta refresh & JS URLs
+    const homeRes = await fetch(`${ctx.baseUrl}/r/${created.code}/`, { headers: { Cookie: superCookie } });
+    assert.equal(homeRes.status, 200);
+    const homeHtml = await homeRes.text();
+    assert.ok(!/http-equiv=["']?Content-Security-Policy/i.test(homeHtml));
+    assert.ok(!homeHtml.includes('integrity='));
+    assert.ok(homeHtml.includes(`url=/r/${created.code}/webpages/index.html`));
+    assert.ok(homeHtml.includes(`src="/r/${created.code}/web-static/su.js"`));
+    assert.ok(homeHtml.includes('var check = { src: /^http/ };'));
+    assert.ok(homeHtml.includes(`"/r/${created.code}/web-static/app.js"`));
+    assert.ok(homeHtml.includes(`url: "/r/${created.code}/"`));
+    assert.ok(homeHtml.includes(`location.href = "/r/${created.code}/login.htm"`));
+
+    // Verify Mercusys vendor detected automatically
+    const sessSnap = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, { headers: { Cookie: superCookie } })
+    ).json();
+    const active = sessSnap.sessions.find((s) => s.code === created.code);
+    assert.equal(active.phoneMeta.routerBrand, 'Mercusys');
+
+    // 2. External JS with missing Content-Type + nosniff gets MIME fixed, nosniff stripped, tplinkwifi.net rewritten
+    const jsRes = await fetch(`${ctx.baseUrl}/r/${created.code}/web-static/su.js`, {
+      headers: { Cookie: superCookie },
+    });
+    assert.equal(jsRes.status, 200);
+    assert.ok((jsRes.headers.get('content-type') || '').includes('application/javascript'));
+    assert.equal(jsRes.headers.get('x-content-type-options'), null);
+    const jsText = await jsRes.text();
+    assert.ok(jsText.includes(`"/r/${created.code}/userRpm/MenuRpm.htm"`));
+    assert.ok(jsText.includes(`"/r/${created.code}/web-static/lang.json"`));
+    assert.ok(jsText.includes(`url:"/r/${created.code}/"`));
+
+    // 3. Location redirect pointing to mwlogin.net stays inside /r/<code>/
+    const redirRes = await fetch(`${ctx.baseUrl}/r/${created.code}/redir`, {
+      headers: { Cookie: superCookie },
+      redirect: 'manual',
+    });
+    assert.equal(redirRes.status, 302);
+    assert.equal(redirRes.headers.get('location'), `${ctx.baseUrl}/r/${created.code}/webpages/login.html`);
+
+    // 4. Root POST /?code=7&asyn=1 & GET / from router referer reach router instead of ISP Panel
+    const apiPostRes = await fetch(`${ctx.baseUrl}/?code=7&asyn=1`, {
+      method: 'POST',
+      headers: {
+        Cookie: superCookie,
+        Referer: `${ctx.baseUrl}/r/${created.code}/`,
+        'Content-Type': 'text/plain',
+      },
+      body: 'id 1|0,0',
+    });
+    assert.equal(apiPostRes.status, 200);
+    const apiJson = await apiPostRes.json();
+    assert.equal(apiJson.path, '/?code=7&asyn=1');
+
+    const rootGetWithRouterRef = await fetch(`${ctx.baseUrl}/`, {
+      headers: {
+        Cookie: superCookie,
+        Referer: `${ctx.baseUrl}/r/${created.code}/`,
+      },
+      redirect: 'manual',
+    });
+    assert.equal(rootGetWithRouterRef.status, 200);
+    const rootHtml = await rootGetWithRouterRef.text();
+    assert.ok(rootHtml.includes('<title>AC12G</title>'));
+
+    // Without router context, GET / still serves ISP Dashboard
+    const rootPanelRes = await fetch(`${ctx.baseUrl}/`, { headers: { Cookie: superCookie } });
+    const rootPanelHtml = await rootPanelRes.text();
+    assert.ok(rootPanelHtml.includes('Remote Router Support'));
+
+    phoneWs.close();
+  });
 });

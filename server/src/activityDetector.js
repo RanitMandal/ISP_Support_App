@@ -71,7 +71,7 @@ function classifyRouterActivity(method, rawPath) {
     }
   }
 
-  if (path === '/' || path === '/index.html' || path === '/index.htm') {
+  if (upperMethod === 'GET' && (path === '/' || path === '/index.html' || path === '/index.htm')) {
     return "Opened your router's admin page";
   }
 
