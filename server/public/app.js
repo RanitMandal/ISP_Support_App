@@ -807,7 +807,7 @@ window.openLogModal = (code) => {
     : '<div class="empty-state">No activity yet.</div>';
 
   const traceHtml = traces.length
-    ? `<div style="margin-top:14px;"><strong>Router HTTP Trace (latest ${traces.length})</strong></div>` +
+    ? `<div style="margin-top:12px;"><strong>Router HTTP Trace (${traces.length})</strong></div>` +
       traces
         .slice()
         .reverse()
@@ -815,13 +815,13 @@ window.openLogModal = (code) => {
           const ok = Number(t.status) >= 200 && Number(t.status) < 400;
           const badgeColor = ok ? '#16a34a' : '#dc2626';
           return `
-        <div class="log-row" style="font-size:12px;">
+        <div class="log-row" style="font-size:11.5px;padding:6px 8px;">
           <span class="log-time">${escapeHtml(t.timeLabel || '')}</span>
-          <span>
+          <span style="word-break:break-all;">
             <strong style="color:${badgeColor};">${escapeHtml(String(t.status))}</strong>
             <code>${escapeHtml(t.method)} ${escapeHtml(t.path)}</code>
-            ${t.contentType ? `<span class="hint">· ${escapeHtml(t.contentType)}</span>` : ''}
-            <span class="hint">· ${formatBytes(t.bytes || 0)}</span>
+            ${t.contentType ? `<span class="hint"> · ${escapeHtml(t.contentType)}</span>` : ''}
+            <span class="hint"> · ${formatBytes(t.bytes || 0)}</span>
             ${t.error ? `<span style="color:#dc2626;"> · ${escapeHtml(t.error)}</span>` : ''}
           </span>
         </div>`;
@@ -829,7 +829,7 @@ window.openLogModal = (code) => {
         .join('')
     : '';
 
-  el.logModalBody.innerHTML = activityHtml + traceHtml;
+  el.logModalBody.innerHTML = (traceHtml ? traceHtml + '<hr class="modal-sep" />' : '') + activityHtml;
   el.logModal.classList.remove('hidden');
 };
 

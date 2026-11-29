@@ -863,10 +863,15 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
     assert.equal(await ajaxRes.text(), 'ok');
 
     assert.ok(capturedForward);
-    assert.equal(capturedForward.headers.cookie, 'SESSIONID=router99');
-    assert.equal(capturedForward.headers['cf-connecting-ip'], undefined);
-    assert.equal(capturedForward.headers['cf-ray'], undefined);
-    assert.equal(capturedForward.headers['x-forwarded-for'], undefined);
+    assert.equal(capturedForward.headers.Cookie, 'SESSIONID=router99');
+    assert.equal(capturedForward.headers.cookie, undefined);
+    assert.equal(
+      Object.keys(capturedForward.headers).some((k) => /^(cf-|x-forwarded)/i.test(k)),
+      false
+    );
+    assert.equal(capturedForward.headers['CF-Connecting-IP'], undefined);
+    assert.equal(capturedForward.headers['CF-Ray'], undefined);
+    assert.equal(capturedForward.headers['X-Forwarded-For'], undefined);
 
     phoneWs.close();
   });
@@ -2110,15 +2115,22 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
     ).json();
 
     let forwardedHasIfNoneMatch = false;
+    let sawTitleCaseUserAgent = false;
+    let sawLowercaseHeader = false;
+    let sawCdnCgi = false;
     const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}&routerIp=192.168.1.1`);
     await new Promise((resolve) => {
       phoneWs.on('message', (raw) => {
         const msg = JSON.parse(raw.toString());
         if (msg.type === 'welcome') resolve();
         if (msg.type === 'http_request') {
-          if (msg.headers && (msg.headers['if-none-match'] || msg.headers['if-modified-since'])) {
+          if (msg.path && msg.path.startsWith('/cdn-cgi/')) sawCdnCgi = true;
+          const keys = Object.keys(msg.headers || {});
+          if (keys.some((k) => k === 'if-none-match' || k === 'if-modified-since')) {
             forwardedHasIfNoneMatch = true;
           }
+          if (keys.includes('User-Agent')) sawTitleCaseUserAgent = true;
+          if (keys.some((k) => k !== canonicalTestCaseCheck(k))) sawLowercaseHeader = true;
           const html = `<html><head><title>AC12G</title><meta http-equiv="Content-Security-Policy" content="default-src 'self'"><script src="http://mwlogin.net/web-static/common.js"></script></head><body>OK</body></html>`;
           phoneWs.send(
             JSON.stringify({
@@ -2132,6 +2144,13 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
         }
       });
     });
+
+    function canonicalTestCaseCheck(name) {
+      return name
+        .split('-')
+        .map((p) => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase())
+        .join('-');
+    }
 
     // Launch via /panel/launch/:slug -> redirects to https://rx-....rr.sundaram.test/?sb_launch=...
     const launchRes = await fetch(`${ctx.baseUrl}/panel/launch/${created.slug}`, {
@@ -2173,6 +2192,7 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
             Host: parsedLaunch.host,
             Cookie: subCookie,
             'If-None-Match': '"old-etag"',
+            'User-Agent': 'SundaramTestAgent/1.0',
           },
         },
         (res) => {
@@ -2187,9 +2207,46 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
     });
     assert.equal(wildRes.status, 200);
     assert.equal(forwardedHasIfNoneMatch, false);
+    assert.equal(sawTitleCaseUserAgent, true);
+    assert.equal(sawLowercaseHeader, false);
     assert.ok(!/Content-Security-Policy/i.test(wildRes.body));
     assert.ok(wildRes.body.includes('src="/web-static/common.js"'));
     assert.ok(!wildRes.body.includes('mwlogin.net'));
+
+    // Cloudflare RUM beacons (/cdn-cgi/rum) must return 204 locally without hitting the router
+    const cdnWildRes = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: ctx.port,
+          path: '/cdn-cgi/rum?site=test',
+          method: 'POST',
+          headers: {
+            Host: parsedLaunch.host,
+            Cookie: subCookie,
+            'Content-Type': 'text/plain',
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode }));
+        }
+      );
+      req.on('error', reject);
+      req.end('{"rum":1}');
+    });
+    assert.equal(cdnWildRes.status, 204);
+
+    const cdnRootRes = await fetch(`${ctx.baseUrl}/cdn-cgi/rum?site=test`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain',
+        Referer: `${ctx.baseUrl}/r/${created.code}/`,
+      },
+      body: '{"rum":1}',
+    });
+    assert.equal(cdnRootRes.status, 204);
+    assert.equal(sawCdnCgi, false);
 
     phoneWs.close();
   });

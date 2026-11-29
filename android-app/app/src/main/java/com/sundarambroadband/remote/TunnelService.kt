@@ -448,6 +448,8 @@ class TunnelService : Service() {
         }
 
         val reqBuilder = Request.Builder().url(parsedTarget)
+        val canonicalHeaders = linkedMapOf<String, String>()
+        var requestContentType = ""
 
         try {
             if (headersJson != null) {
@@ -455,21 +457,29 @@ class TunnelService : Service() {
                 while (keys.hasNext()) {
                     val k = keys.next()
                     val lower = k.lowercase(Locale.US)
+                    if (lower == "content-type") {
+                        requestContentType = headersJson.optString(k, "").trim()
+                        continue
+                    }
                     if (lower in setOf(
-                            "host", "content-length", "content-type", "accept-encoding",
+                            "host", "content-length", "accept-encoding",
                             "connection", "transfer-encoding", "te", "upgrade",
                             "keep-alive", "proxy-connection"
                         )
                     ) {
                         continue
                     }
-                    reqBuilder.header(k, headersJson.optString(k, ""))
+                    val canonicalName = canonicalHttpHeaderName(lower)
+                    val valStr = headersJson.optString(k, "")
+                    canonicalHeaders[canonicalName] = valStr
+                    reqBuilder.header(canonicalName, valStr)
                 }
             }
 
             val reqBytes = if (bodyB64.isNotEmpty()) Base64.decode(bodyB64, Base64.DEFAULT) else ByteArray(0)
             if (method != "GET" && method != "HEAD") {
-                val contentType = headersJson?.optString("content-type", "")?.takeIf { it.isNotBlank() }
+                val contentType = requestContentType.takeIf { it.isNotBlank() }
+                if (contentType != null) canonicalHeaders["Content-Type"] = contentType
                 reqBuilder.method(method, reqBytes.toRequestBody(contentType?.toMediaTypeOrNull()))
             } else {
                 reqBuilder.method(method, null)
@@ -485,12 +495,209 @@ class TunnelService : Service() {
                 request = builtRequest,
                 ws = ws,
                 reqId = reqId,
+                targetScheme = targetScheme,
                 targetIp = targetIp,
-                reqSize = reqBytes.size,
+                targetPort = targetPort,
+                method = method,
+                safePath = safePath,
+                canonicalHeaders = canonicalHeaders,
+                reqBytes = reqBytes,
                 attemptsRemaining = maxAttempts
             )
         } catch (_: IllegalArgumentException) {
             sendErrorResponse(ws, reqId, 400, "Blocked malformed request header")
+        }
+    }
+
+    private fun canonicalHttpHeaderName(lowerName: String): String = when (lowerName) {
+        "accept" -> "Accept"
+        "accept-language" -> "Accept-Language"
+        "authorization" -> "Authorization"
+        "cache-control" -> "Cache-Control"
+        "content-type" -> "Content-Type"
+        "cookie" -> "Cookie"
+        "origin" -> "Origin"
+        "pragma" -> "Pragma"
+        "range" -> "Range"
+        "referer" -> "Referer"
+        "user-agent" -> "User-Agent"
+        "x-requested-with" -> "X-Requested-With"
+        else -> lowerName.split('-').joinToString("-") { part ->
+            part.replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase(Locale.US) else c.toString() }
+        }
+    }
+
+    private fun sendRouterHttpResponse(
+        ws: WebSocket,
+        reqId: String,
+        status: Int,
+        resHeaders: JSONObject,
+        resBytes: ByteArray,
+        reqSize: Int
+    ) {
+        val resJson = JSONObject().apply {
+            put("type", "http_response")
+            put("reqId", reqId)
+            put("status", status)
+            put("headers", resHeaders)
+            put("bodyBase64", Base64.encodeToString(resBytes, Base64.NO_WRAP))
+        }
+        ws.send(resJson.toString())
+        TunnelStateBus.update {
+            it.copy(bytesUsed = it.bytesUsed + reqSize + resBytes.size)
+        }
+    }
+
+    private fun tryRawHttpFallbackOrError(
+        ws: WebSocket,
+        reqId: String,
+        targetScheme: String,
+        targetIp: String,
+        targetPort: Int,
+        method: String,
+        safePath: String,
+        canonicalHeaders: Map<String, String>,
+        reqBytes: ByteArray,
+        originalError: Exception
+    ) {
+        val wNet = currentWifiNet
+        if (targetScheme == "http" && wNet != null && !stopping) {
+            try {
+                val rawResp = rawHttpFallbackOverWifi(
+                    wifiNet = wNet,
+                    targetIp = targetIp,
+                    targetPort = targetPort,
+                    method = method,
+                    safePath = safePath,
+                    canonicalHeaders = canonicalHeaders,
+                    reqBytes = reqBytes
+                )
+                sendRouterHttpResponse(ws, reqId, rawResp.first, rawResp.second, rawResp.third, reqBytes.size)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        sendErrorResponse(
+            ws,
+            reqId,
+            502,
+            "Router unreachable ($targetIp): ${originalError.message ?: originalError.javaClass.simpleName}"
+        )
+    }
+
+    private fun rawHttpFallbackOverWifi(
+        wifiNet: Network,
+        targetIp: String,
+        targetPort: Int,
+        method: String,
+        safePath: String,
+        canonicalHeaders: Map<String, String>,
+        reqBytes: ByteArray
+    ): Triple<Int, JSONObject, ByteArray> {
+        if (!NetworkUtils.isPrivateLanIp(targetIp)) {
+            throw IOException("Refusing non-LAN IP")
+        }
+        wifiNet.socketFactory.createSocket().use { sock ->
+            sock.soTimeout = 15000
+            sock.connect(java.net.InetSocketAddress(targetIp, targetPort), 8000)
+
+            val out = sock.getOutputStream()
+            val cleanPath = safePath.replace(Regex("[\\r\\n\\u0000]"), "")
+            val hostVal = if (targetPort == 80) targetIp else "$targetIp:$targetPort"
+            val reqHead = StringBuilder()
+            reqHead.append("$method $cleanPath HTTP/1.0\r\n")
+            reqHead.append("Host: $hostVal\r\n")
+            for ((name, value) in canonicalHeaders) {
+                val safeName = name.replace(Regex("[^!#$%&'*+\\-.^_`|~0-9A-Za-z]"), "")
+                val safeVal = value.replace(Regex("[\\r\\n\\u0000]"), "")
+                if (safeName.isNotEmpty() &&
+                    !safeName.equals("Host", true) &&
+                    !safeName.equals("Connection", true) &&
+                    !safeName.equals("Accept-Encoding", true) &&
+                    !safeName.equals("Content-Length", true)
+                ) {
+                    reqHead.append("$safeName: $safeVal\r\n")
+                }
+            }
+            if (method != "GET" && method != "HEAD" && reqBytes.isNotEmpty()) {
+                reqHead.append("Content-Length: ${reqBytes.size}\r\n")
+            }
+            reqHead.append("Accept-Encoding: identity\r\n")
+            reqHead.append("Connection: close\r\n\r\n")
+
+            out.write(reqHead.toString().toByteArray(Charsets.ISO_8859_1))
+            if (reqBytes.isNotEmpty() && method != "GET" && method != "HEAD") {
+                out.write(reqBytes)
+            }
+            out.flush()
+
+            val input = sock.getInputStream()
+            val baos = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            while (total < MAX_ROUTER_RESPONSE_BYTES) {
+                val n = try {
+                    input.read(buf, 0, minOf(buf.size, MAX_ROUTER_RESPONSE_BYTES - total))
+                } catch (_: java.net.SocketTimeoutException) {
+                    break
+                }
+                if (n <= 0) break
+                baos.write(buf, 0, n)
+                total += n
+            }
+            val raw = baos.toByteArray()
+            if (raw.isEmpty()) throw IOException("Empty raw response from router")
+
+            val asLatin = String(raw, Charsets.ISO_8859_1)
+            val trimmedStart = asLatin.indexOfFirst { it != '\r' && it != '\n' && it != ' ' }.coerceAtLeast(0)
+            if (!asLatin.startsWith("HTTP/", trimmedStart, ignoreCase = true)) {
+                val preview = asLatin.substring(trimmedStart).trimStart()
+                if (preview.startsWith("cookie ", ignoreCase = true) ||
+                    preview.startsWith("Cookie ", ignoreCase = true)
+                ) {
+                    throw IOException("Router echoed raw headers without HTTP response")
+                }
+                val bodySlice = if (trimmedStart > 0) raw.copyOfRange(trimmedStart, raw.size) else raw
+                val guessedCt = if (preview.startsWith("<")) {
+                    "text/html; charset=utf-8"
+                } else {
+                    "application/octet-stream"
+                }
+                return Triple(200, JSONObject().put("content-type", guessedCt), bodySlice)
+            }
+
+            var sepIdx = asLatin.indexOf("\r\n\r\n", trimmedStart)
+            var sepLen = 4
+            val lfSep = asLatin.indexOf("\n\n", trimmedStart)
+            if (lfSep >= 0 && (sepIdx < 0 || lfSep < sepIdx)) {
+                sepIdx = lfSep
+                sepLen = 2
+            }
+            val headerBlock = if (sepIdx >= 0) asLatin.substring(trimmedStart, sepIdx) else asLatin.substring(trimmedStart)
+            val bodyBytes = if (sepIdx >= 0) raw.copyOfRange(sepIdx + sepLen, raw.size) else ByteArray(0)
+
+            val lines = headerBlock.split(Regex("\\r?\\n"))
+            val statusMatch = Regex("^HTTP/\\d\\.\\d\\s+(\\d{3})").find(lines.firstOrNull().orEmpty())
+            val status = statusMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 200
+            val resHeaders = JSONObject()
+            val cookieArr = JSONArray()
+            for (i in 1 until lines.size) {
+                val line = lines[i]
+                val colon = line.indexOf(':')
+                if (colon <= 0) continue
+                val name = line.substring(0, colon).trim().lowercase(Locale.US)
+                val value = line.substring(colon + 1).trim()
+                if (name in setOf("content-encoding", "content-length", "transfer-encoding", "connection")) continue
+                if (name == "set-cookie") {
+                    cookieArr.put(value)
+                } else {
+                    resHeaders.put(name, value)
+                }
+            }
+            if (cookieArr.length() > 0) {
+                resHeaders.put("set-cookie", cookieArr)
+            }
+            return Triple(status, resHeaders, bodyBytes)
         }
     }
 
@@ -499,8 +706,13 @@ class TunnelService : Service() {
         request: Request,
         ws: WebSocket,
         reqId: String,
+        targetScheme: String,
         targetIp: String,
-        reqSize: Int,
+        targetPort: Int,
+        method: String,
+        safePath: String,
+        canonicalHeaders: Map<String, String>,
+        reqBytes: ByteArray,
         attemptsRemaining: Int
     ) {
         client.newCall(request).enqueue(object : Callback {
@@ -513,14 +725,30 @@ class TunnelService : Service() {
                             request = request,
                             ws = ws,
                             reqId = reqId,
+                            targetScheme = targetScheme,
                             targetIp = targetIp,
-                            reqSize = reqSize,
+                            targetPort = targetPort,
+                            method = method,
+                            safePath = safePath,
+                            canonicalHeaders = canonicalHeaders,
+                            reqBytes = reqBytes,
                             attemptsRemaining = attemptsRemaining - 1
                         )
                     }
                     return
                 }
-                sendErrorResponse(ws, reqId, 502, "Router unreachable ($targetIp): ${e.message ?: "IO error"}")
+                tryRawHttpFallbackOrError(
+                    ws = ws,
+                    reqId = reqId,
+                    targetScheme = targetScheme,
+                    targetIp = targetIp,
+                    targetPort = targetPort,
+                    method = method,
+                    safePath = safePath,
+                    canonicalHeaders = canonicalHeaders,
+                    reqBytes = reqBytes,
+                    originalError = e
+                )
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -556,18 +784,7 @@ class TunnelService : Service() {
                             }
                         }
 
-                        val resJson = JSONObject().apply {
-                            put("type", "http_response")
-                            put("reqId", reqId)
-                            put("status", resp.code)
-                            put("headers", resHeaders)
-                            put("bodyBase64", Base64.encodeToString(resBytes, Base64.NO_WRAP))
-                        }
-                        ws.send(resJson.toString())
-
-                        TunnelStateBus.update {
-                            it.copy(bytesUsed = it.bytesUsed + reqSize + resBytes.size)
-                        }
+                        sendRouterHttpResponse(ws, reqId, resp.code, resHeaders, resBytes, reqBytes.size)
                     }
                 } catch (e: IOException) {
                     if (attemptsRemaining > 1 && !stopping) {
@@ -578,14 +795,30 @@ class TunnelService : Service() {
                                 request = request,
                                 ws = ws,
                                 reqId = reqId,
+                                targetScheme = targetScheme,
                                 targetIp = targetIp,
-                                reqSize = reqSize,
+                                targetPort = targetPort,
+                                method = method,
+                                safePath = safePath,
+                                canonicalHeaders = canonicalHeaders,
+                                reqBytes = reqBytes,
                                 attemptsRemaining = attemptsRemaining - 1
                             )
                         }
                         return
                     }
-                    sendErrorResponse(ws, reqId, 502, "Router read error ($targetIp): ${e.message ?: "EOF"}")
+                    tryRawHttpFallbackOrError(
+                        ws = ws,
+                        reqId = reqId,
+                        targetScheme = targetScheme,
+                        targetIp = targetIp,
+                        targetPort = targetPort,
+                        method = method,
+                        safePath = safePath,
+                        canonicalHeaders = canonicalHeaders,
+                        reqBytes = reqBytes,
+                        originalError = e
+                    )
                 } catch (e: Exception) {
                     sendErrorResponse(ws, reqId, 502, "Router proxy error ($targetIp): ${e.javaClass.simpleName}")
                 }

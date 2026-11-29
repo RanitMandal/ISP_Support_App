@@ -1247,6 +1247,9 @@ function createAppServer(options = {}) {
     })
   );
 
+  // Short-circuit Cloudflare Web Analytics / RUM beacons so they are never forwarded to customer LAN routers
+  app.all('/cdn-cgi/*', (_req, res) => res.status(204).end());
+
   // 8. Protected Fallback Catcher
   app.use(rawBodyParser, (req, res, next) => {
     const user = getStaffUser(req);

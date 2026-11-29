@@ -312,20 +312,20 @@ function __sbClientShim(PREFIX) {
   }, true);
 }
 
-var ALLOWED_ROUTER_REQ_HEADERS = new Set([
-  'accept',
-  'accept-language',
-  'authorization',
-  'cache-control',
-  'content-type',
-  'cookie',
-  'origin',
-  'pragma',
-  'range',
-  'referer',
-  'user-agent',
-  'x-requested-with',
-]);
+var CANONICAL_ROUTER_REQ_HEADERS = {
+  accept: 'Accept',
+  'accept-language': 'Accept-Language',
+  authorization: 'Authorization',
+  'cache-control': 'Cache-Control',
+  'content-type': 'Content-Type',
+  cookie: 'Cookie',
+  origin: 'Origin',
+  pragma: 'Pragma',
+  range: 'Range',
+  referer: 'Referer',
+  'user-agent': 'User-Agent',
+  'x-requested-with': 'X-Requested-With',
+};
 
 var STRIPPED_COOKIE_NAMES = new Set([
   'sb_staff_session',
@@ -645,6 +645,9 @@ function isSafeProxyTargetPath(targetPath) {
  */
 async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix = '', routeId = '' }) {
   const cleanTargetPath = stripDuplicateProxyPrefix(targetPath, prefix);
+  if (cleanTargetPath.startsWith('/cdn-cgi/')) {
+    return res.status(204).end();
+  }
   if (!isSafeProxyTargetPath(cleanTargetPath)) {
     return res.status(400).send(renderStatusPage('Invalid Path', 'Blocked unsafe router request path.'));
   }
@@ -675,16 +678,17 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
   for (const [k, v] of Object.entries(req.headers || {})) {
     const lower = k.toLowerCase();
     if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-    if (!ALLOWED_ROUTER_REQ_HEADERS.has(lower)) continue;
+    const outName = CANONICAL_ROUTER_REQ_HEADERS[lower];
+    if (!outName) continue;
     if (lower === 'origin') {
-      cleanHeaders[k] = routerBaseUrl;
+      cleanHeaders[outName] = routerBaseUrl;
     } else if (lower === 'referer') {
-      cleanHeaders[k] = buildRouterReferer(String(v), routerBaseUrl, prefix);
+      cleanHeaders[outName] = buildRouterReferer(String(v), routerBaseUrl, prefix);
     } else if (lower === 'cookie') {
       const filtered = filterRouterCookies(Array.isArray(v) ? v.join('; ') : v);
-      if (filtered) cleanHeaders[k] = filtered;
+      if (filtered) cleanHeaders[outName] = filtered;
     } else {
-      cleanHeaders[k] = Array.isArray(v) ? v.join(', ') : String(v);
+      cleanHeaders[outName] = Array.isArray(v) ? v.join(', ') : String(v);
     }
   }
 

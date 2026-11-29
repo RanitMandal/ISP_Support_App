@@ -39,9 +39,9 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 **Git Branch:** `testing` · **Tag:** `v1.6.0-test` · **Android:** `v1.6.0` (`versionCode 11`) · **Server:** `v1.0.0`
 
 **Testing / Beta Downloads:**
-- Android Signed APK: [`My-Sundaram-v1.6.0-test-vc11.apk`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) (`2,533,338` bytes)
-- Google Play Bundle AAB: [`My-Sundaram-v1.6.0-test-vc11.aab`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) (`3,412,856` bytes)
-- Relay Server Update ZIP: [`sundaram-relay-server-v1.6.0-test.zip`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) (`438,229` bytes)
+- Android Signed APK: [`My-Sundaram-v1.6.0-test-vc11.apk`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.apk) (`2,537,206` bytes)
+- Google Play Bundle AAB: [`My-Sundaram-v1.6.0-test-vc11.aab`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/My-Sundaram-v1.6.0-test-vc11.aab) (`3,419,189` bytes)
+- Relay Server Update ZIP: [`sundaram-relay-server-v1.6.0-test.zip`](https://github.com/RanitMandal/ISP_Support_App/raw/testing/releases/v1.6.0-test/sundaram-relay-server-v1.6.0-test.zip) (`438,906` bytes)
 - SHA-256 Checksums: [`releases/v1.6.0-test/SHA256SUMS.txt`](./releases/v1.6.0-test/SHA256SUMS.txt)
 - Screenshots: [`screenshots/v1.6.0-test/`](./screenshots/v1.6.0-test/) (App + Server Web Panel)
 
@@ -76,6 +76,9 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
   - Configured `wifiClient` in `TunnelService.buildWifiClientForTarget()` ([`TunnelService.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/TunnelService.kt)) with `ConnectionPool(0, 1, TimeUnit.MILLISECONDS)`, `Dispatcher` (`maxRequests = 16`, `maxRequestsPerHost = 1`), `readTimeout = 18s`, `Connection: close`, `Accept-Encoding: identity`, `@` path allowance (`@2x` retina assets) with strict `username`/`password` emptiness verification, `try/catch` EOF byte-salvage inside `onResponse` (fixing embedded `httpd` off-by-1 `Content-Length` stalls), and automatic retry (`<= 3` attempts, `120ms` backoff on idempotent calls).
   - Hardened [`server/src/proxyHandler.js`](./server/src/proxyHandler.js), [`server/src/sessionStore.js`](./server/src/sessionStore.js), & [`server/src/index.js`](./server/src/index.js) with `<head>` wrapping before bare `<frameset>` tags, HTML body sniffing on extensionless endpoints (`/` / `/cgi`), `/cgi?...` & TP-Link asset rewriting, double-prefix deduplication (`/r/<id>/r/<id>/...`), `<meta name="referrer">` stripping, panel CSP/`X-Frame-Options` header cleanup on fallback routes, `X-Forwarded-Proto`/`cf-visitor` HTTPS scheme detection, live **Router HTTP Trace (`proxyTraces`)** inside the Activity modal, `Cache-Control: no-store` on `/panel` assets (`?v=1604` cache-busting), and WebSocket `snapshot` syncing for `sessionExpiresAt`.
   - Added cross-domain wildcard SSO launch handoff (`GET /panel/launch/:code` + 60s signed `?sb_launch=...` token, host-aware cookie `Domain` scoping in [`server/src/auth.js`](./server/src/auth.js)), `sanitizeBodyForRootDomain()` in wildcard root mode, and stripped `If-None-Match` / `If-Modified-Since` headers so browsers never receive stale `304` router assets.
+  - Canonicalized forwarded router HTTP request headers to Title-Case (`Cookie`, `User-Agent`, `Referer`, `Origin`, `Accept`, `Content-Type`, etc.) in [`server/src/proxyHandler.js`](./server/src/proxyHandler.js) and [`TunnelService.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/TunnelService.kt) (`canonicalHttpHeaderName()`).
+  - Short-circuited Cloudflare RUM/internal beacons (`/cdn-cgi/*`) with HTTP `204` locally in [`server/src/index.js`](./server/src/index.js) and [`server/src/proxyHandler.js`](./server/src/proxyHandler.js) so browser beacons never hit the router or trigger `502` errors.
+  - Added raw `HTTP/1.0` over Wi-Fi socket fallback (`rawHttpFallbackOverWifi()` in [`TunnelService.kt`](./android-app/app/src/main/java/com/sundarambroadband/remote/TunnelService.kt)) when OkHttp rejects legacy embedded `httpd` responses (`Unexpected status line`), and prioritized `Router HTTP Trace` above Customer Activity in [`server/public/app.js`](./server/public/app.js) (`?v=1605` in [`server/public/index.html`](./server/public/index.html)).
 
 ### Upgraded
 - Bumped Android app to **`v1.6.0` (`versionCode 11`)** in [`android-app/app/build.gradle.kts`](./android-app/app/build.gradle.kts).
@@ -84,7 +87,7 @@ All notable additions, changes, upgrades, removals, security fixes, and verifica
 - Custom self-signed TLS trust for LAN HTTPS routers (`https://192.168.x.x`) in `TunnelService.buildWifiClientForTarget()` is strictly restricted to the Wi-Fi socket factory, explicit `expectedHost` hostname match, and `NetworkUtils.isPrivateLanIp()` verification; relay server communication via `EndpointVault` continues enforcing system certificate validation and DoH isolation.
 
 ### Verified
-- `server`: `npm test` (`20/20` passing integration & security tests, covering Mercusys `AC12G`, TP-Link SPA/frameset, opaque `rx-*` URLs, cross-domain wildcard SSO launch, and admin/user configurable session auto-logout) + `npm run security-check` (`SECURITY_CHECK_OK`).
+- `server`: `npm test` (`20/20` passing integration & security tests, covering Mercusys `AC12G`, TP-Link SPA/frameset, opaque `rx-*` URLs, Title-Case router headers, `/cdn-cgi/*` `204` short-circuit, cross-domain wildcard SSO launch, and admin/user configurable session auto-logout) + `npm run security-check` (`SECURITY_CHECK_OK`).
 - `android-app`: `:app:testDebugUnitTest` (`7/7` passing unit tests in `SecurityAndNetworkTest`), `:app:lintVitalRelease`, `:app:minifyReleaseWithR8`, `:app:bundleRelease`, and `:app:assembleRelease`.
 
 ---
