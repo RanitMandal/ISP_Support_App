@@ -139,6 +139,10 @@ function __sbClientShim(PREFIX) {
       return addPrefix(s);
     }
     try {
+      var curPath = window.location.pathname || '';
+      if ((curPath === PREFIX || curPath === PREFIX + '/') && (s.indexOf('../') === 0 || s.indexOf('./') === 0)) {
+        return addPrefix('/' + s.replace(/^(?:\.\.\/|\.\/)+/, ''));
+      }
       var curOrigin = window.location.origin;
       var curHost = window.location.host;
       if (s.indexOf(curOrigin + '/') === 0 || s === curOrigin) {
@@ -416,7 +420,7 @@ function rewriteJsSegment(jsText, prefix, alreadyPrefixed, originRe) {
       (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
     )
     .replace(
-      /(["'])\/(?=(?:web-static|webpages|common|userRpm|cgi-bin|cgi(?=[?\/"'])|boaform|dynaform|localization|help|luci-static|data|themes|locale|images|img|css|js|style|scripts|lib|assets|login|index|main|pc|mobile|api|goform|action|sys|frame|public|dist|web|router|portal|static|frame\.htm|\?))([^"']*)/gi,
+      /(["'])\/(?=(?:web-static|webpages|common|userRpm|cgi-bin|cgi(?=[?\/"'])|boaform|dynaform|localization|help|luci-static|data|themes|locale|images|img|css|js|style|scripts|lib|assets|login|index|main|pc|mobile|api|goform|action|sys|frame|public|dist|web|router|portal|static|local|oem|res|module|lang|su|slp|uci|frame\.htm|login\.htm|index\.htm|\?))([^"']*)/gi,
       (m, q, rest) => (alreadyPrefixed(rest) ? m : `${q}${prefix}/${rest}`)
     )
     .replace(
@@ -430,7 +434,7 @@ function rewriteJsSegment(jsText, prefix, alreadyPrefixed, originRe) {
   return out;
 }
 
-function rewriteHtmlSegment(htmlText, prefix, alreadyPrefixed, originRe) {
+function rewriteHtmlSegment(htmlText, prefix, alreadyPrefixed, originRe, isRootPage = false) {
   let out = htmlText.replace(ROUTER_DEFAULT_HOSTS_RE, () => prefix);
   if (originRe) {
     out = out.replace(originRe, () => prefix);
@@ -440,6 +444,22 @@ function rewriteHtmlSegment(htmlText, prefix, alreadyPrefixed, originRe) {
     .replace(/<meta[^>]+http-equiv\s*=\s*["']?(?:Content-Security-Policy|X-Frame-Options)[^>]*>/gi, '')
     .replace(/<meta[^>]+name\s*=\s*["']?referrer[^>]*>/gi, '')
     .replace(/\s+integrity\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+
+  if (isRootPage) {
+    out = out
+      .replace(
+        /(\b(?:href|src|action|background|data-src|data-url|data-href|data-main|poster)\s*=\s*["'])(?:\.\.\/)+([^"']*)/gi,
+        (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
+      )
+      .replace(
+        /(<[^>]*\b(?:href|src|action|background|data-src|data-url|data-href|data-main|poster)\s*=\s*)(?:\.\.\/)+([^\s>"']*)/gi,
+        (m, p1, rest) => (alreadyPrefixed(rest) ? m : `${p1}${prefix}/${rest}`)
+      )
+      .replace(
+        /url\(\s*(['"]?)(?:\.\.\/)+([^)'"\s]*)/gi,
+        (m, q, rest) => (alreadyPrefixed(rest) ? m : `url(${q}${prefix}/${rest}`)
+      );
+  }
 
   // Quoted HTML attributes (including inside escaped strings if present)
   out = out.replace(
@@ -472,7 +492,7 @@ function rewriteHtmlSegment(htmlText, prefix, alreadyPrefixed, originRe) {
   return out;
 }
 
-function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHeaders = null) {
+function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHeaders = null, targetPath = '/') {
   const ct = String(contentType || '').toLowerCase();
   const isHtml = ct.includes('text/html') || ct.includes('application/xhtml');
   const isCss = ct.includes('text/css');
@@ -487,6 +507,9 @@ function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHead
   const prefixNoSlash = prefix.slice(1);
   const alreadyPrefixed = (rest) => rest === prefixNoSlash || rest.startsWith(`${prefixNoSlash}/`);
   const originRe = routerIp ? new RegExp(`https?://${escapeRegExp(routerIp)}(:\\d+)?`, 'gi') : null;
+  const cleanTargetPath = String(targetPath || '/').split('?')[0].toLowerCase();
+  const isRootPage =
+    cleanTargetPath === '/' || cleanTargetPath === '/index.htm' || cleanTargetPath === '/index.html';
 
   if (isHtml) {
     // Process HTML markup and inline <script> bodies separately so JS regex literals aren't corrupted
@@ -495,11 +518,16 @@ function rewriteBodyForPrefix(bodyBuffer, contentType, prefix, routerIp, reqHead
       .map((chunk) => {
         const scriptMatch = chunk.match(/^(<script\b[^>]*>)([\s\S]*?)(<\/script>)$/i);
         if (scriptMatch) {
-          const openTag = rewriteHtmlSegment(scriptMatch[1], prefix, alreadyPrefixed, originRe);
-          const jsBody = rewriteJsSegment(scriptMatch[2], prefix, alreadyPrefixed, originRe);
-          return `${openTag}${jsBody}${scriptMatch[3]}`;
+          const openTag = rewriteHtmlSegment(scriptMatch[1], prefix, alreadyPrefixed, originRe, isRootPage);
+          const isHtmlTemplate = /\btype\s*=\s*["']?(?:text\/html|text\/template|text\/x-template)\b/i.test(
+            scriptMatch[1]
+          );
+          const innerBody = isHtmlTemplate
+            ? rewriteHtmlSegment(scriptMatch[2], prefix, alreadyPrefixed, originRe, isRootPage)
+            : rewriteJsSegment(scriptMatch[2], prefix, alreadyPrefixed, originRe);
+          return `${openTag}${innerBody}${scriptMatch[3]}`;
         }
-        return rewriteHtmlSegment(chunk, prefix, alreadyPrefixed, originRe);
+        return rewriteHtmlSegment(chunk, prefix, alreadyPrefixed, originRe, isRootPage);
       })
       .join('');
 
@@ -608,6 +636,9 @@ function buildRouterReferer(rawReferer, routerBaseUrl, prefix) {
   if (!rawReferer) return `${routerBaseUrl}/`;
   try {
     const u = new URL(rawReferer);
+    if (u.pathname === '/panel' || u.pathname.startsWith('/panel/')) {
+      return `${routerBaseUrl}/`;
+    }
     let pathPart = u.pathname + u.search;
     if (prefix && pathPart.startsWith(prefix)) {
       pathPart = pathPart.slice(prefix.length) || '/';
@@ -797,7 +828,7 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
     }
 
     const finalBody = prefix
-      ? rewriteBodyForPrefix(rawBodyBuf, effectiveContentType, prefix, routerIp, req.headers)
+      ? rewriteBodyForPrefix(rawBodyBuf, effectiveContentType, prefix, routerIp, req.headers, cleanTargetPath)
       : sanitizeBodyForRootDomain(rawBodyBuf, effectiveContentType, routerIp);
 
     if (typeof store.addProxyTrace === 'function') {
@@ -807,7 +838,7 @@ async function forwardHttpToPhone({ store, session, req, res, targetPath, prefix
         status,
         contentType: effectiveContentType,
         bytes: rawBodyBuf.length,
-        error: status >= 400 ? rawBodyBuf.subarray(0, 96).toString('utf8') : '',
+        error: status >= 400 ? rawBodyBuf.subarray(0, 180).toString('utf8') : '',
       });
     }
 

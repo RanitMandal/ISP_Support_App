@@ -513,7 +513,7 @@ class SessionStore {
       status: Math.max(0, Math.floor(Number(status) || 0)),
       contentType: sanitizeShortText(String(contentType || '').split(';')[0], '', 48),
       bytes: Math.max(0, Math.floor(Number(bytes) || 0)),
-      error: sanitizeShortText(error, '', 96),
+      error: sanitizeShortText(error, '', 180),
     };
     session.proxyTraces.push(trace);
     if (session.proxyTraces.length > 40) {

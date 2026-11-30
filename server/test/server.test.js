@@ -2250,4 +2250,100 @@ describe('Sundaram Broadband Remote Router Server (with Auth)', () => {
 
     phoneWs.close();
   });
+
+  it('recovers ../ relative router paths from /r/rx-*, normalizes /panel Referer, and keeps login page free of session timer input', async () => {
+    const ctx = await startTestServer();
+    registerCleanup(ctx);
+
+    const loginHtml = await (await fetch(`${ctx.baseUrl}/panel/login.html`)).text();
+    assert.ok(!loginHtml.includes('loginSessionTimeout'));
+    assert.ok(!loginHtml.includes('Auto-Logout Session Timer'));
+
+    const panelHtml = await (
+      await fetch(`${ctx.baseUrl}/panel/remote`, {
+        headers: { Cookie: await loginAsStaff(ctx.baseUrl) },
+      })
+    ).text();
+    assert.ok(panelHtml.includes('topbar-nav'));
+
+    const staffCookie = await loginAsStaff(ctx.baseUrl);
+    const created = await (
+      await fetch(`${ctx.baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+        body: JSON.stringify({ customerName: 'Mercusys Relative Test' }),
+      })
+    ).json();
+
+    const seenRequests = [];
+    const phoneWs = new WebSocket(`${ctx.wsBaseUrl}/ws/phone?code=${created.code}&routerIp=192.168.1.1`);
+    await new Promise((resolve) => {
+      phoneWs.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'welcome') resolve();
+        if (msg.type === 'http_request') {
+          seenRequests.push({ path: msg.path, headers: msg.headers || {} });
+          if (msg.path === '/') {
+            const html = `<html><head><title>AC12G</title><link rel="stylesheet" href="../web-static/dynaform/class.css"><script src="../web-static/dynaform/class.js"></script><script>var l = "/local/app.js";</script></head><body>OK</body></html>`;
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'text/html' },
+                bodyBase64: Buffer.from(html).toString('base64'),
+              })
+            );
+          } else {
+            phoneWs.send(
+              JSON.stringify({
+                type: 'http_response',
+                reqId: msg.reqId,
+                status: 200,
+                headers: { 'content-type': 'application/javascript' },
+                bodyBase64: Buffer.from('window.classLoaded=true;').toString('base64'),
+              })
+            );
+          }
+        }
+      });
+    });
+
+    // 1. Navigating from /panel/remote strips /panel/remote Referer and rewrites root ../web-static & /local
+    const rootRes = await fetch(`${ctx.baseUrl}/r/${created.slug}/`, {
+      headers: {
+        Cookie: staffCookie,
+        Referer: `${ctx.baseUrl}/panel/remote`,
+      },
+    });
+    assert.equal(rootRes.status, 200);
+    const rootHtml = await rootRes.text();
+    const activeCookie = (rootRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.equal(seenRequests[0].headers.Referer, 'http://192.168.1.1/');
+    assert.ok(rootHtml.includes(`href="/r/${created.slug}/web-static/dynaform/class.css"`));
+    assert.ok(rootHtml.includes(`src="/r/${created.slug}/web-static/dynaform/class.js"`));
+    assert.ok(rootHtml.includes(`var l = "/r/${created.slug}/local/app.js"`));
+
+    // 2. Dynamic "../web-static/..." hitting /r/web-static/... recovers to /web-static/... instead of 404
+    const relRes = await fetch(`${ctx.baseUrl}/r/web-static/dynaform/class.js`, {
+      headers: {
+        Cookie: `${staffCookie}; ${activeCookie}`,
+        Referer: `${ctx.baseUrl}/r/${created.slug}/`,
+      },
+    });
+    assert.equal(relRes.status, 200);
+    assert.equal(await relRes.text(), 'window.classLoaded=true;');
+    assert.equal(seenRequests[1].path, '/web-static/dynaform/class.js');
+
+    // 3. Invalid session code format still returns 404 (never falls back)
+    const badCodeRes = await fetch(`${ctx.baseUrl}/r/999999/test.js`, {
+      headers: {
+        Cookie: `${staffCookie}; ${activeCookie}`,
+        Referer: `${ctx.baseUrl}/r/${created.slug}/`,
+      },
+    });
+    assert.equal(badCodeRes.status, 404);
+
+    phoneWs.close();
+  });
 });

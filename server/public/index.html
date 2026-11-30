@@ -5,36 +5,45 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Sundaram Broadband — Remote Router Login Panel</title>
   <link id="faviconLink" rel="icon" type="image/png" href="/panel/assets/logo-icon.png" />
-  <link rel="stylesheet" href="/panel/styles.css?v=1604" />
+  <link rel="stylesheet" href="/panel/styles.css?v=1606" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <img id="topbarLogoImg" src="/panel/assets/logo-banner.png" alt="Company Logo" class="topbar-logo-banner" />
-        <span id="topbarCompanyName" class="topbar-company-name hidden"></span>
-        <span class="brand-divider"></span>
-        <div class="brand-sub">Remote Router Support</div>
+      <div class="topbar-main">
+        <div class="brand">
+          <img id="topbarLogoImg" src="/panel/assets/logo-banner.png" alt="Company Logo" class="topbar-logo-banner" />
+          <span id="topbarCompanyName" class="topbar-company-name hidden"></span>
+          <span class="brand-divider"></span>
+          <div class="brand-sub">Remote Router Support</div>
+        </div>
+
+        <div class="topbar-status">
+          <div id="serverBadge" class="server-pill">
+            <span class="dot offline"></span>
+            <span id="serverBadgeText">Connecting...</span>
+          </div>
+          <div id="creditBadge" class="credit-pill">Tokens: --</div>
+          <button id="sessionTimerBadge" class="session-pill" title="Auto-logout countdown (click to configure timer)">Session: --:--</button>
+          <button id="btnAccountMenu" class="btn btn-ghost btn-sm">Account</button>
+          <button id="btnLogout" class="btn btn-danger-outline btn-sm">Logout</button>
+        </div>
       </div>
 
-      <div class="topbar-right">
-        <div id="serverBadge" class="server-pill">
-          <span class="dot offline"></span>
-          <span id="serverBadgeText">Connecting...</span>
+      <nav class="topbar-nav" aria-label="Portal Controls">
+        <div class="topbar-nav-group">
+          <button id="btnOpenNewModal" class="btn btn-primary">+ Generate 6-digit code</button>
+          <button id="btnTickets" class="btn btn-ghost">Requests (0)</button>
+          <button id="btnReports" class="btn btn-ghost">Field Scans (0)</button>
+          <button id="btnSessionHistory" class="btn btn-ghost">History</button>
+          <button id="btnCreditLedger" class="btn btn-ghost">Token Log</button>
+          <button id="btnSoundToggle" class="btn btn-ghost" title="Toggle audio chime when customer connects">Sound: On</button>
         </div>
-        <div id="creditBadge" class="credit-pill">Tokens: --</div>
-        <button id="btnOpenNewModal" class="btn btn-primary">+ Generate 6-digit code</button>
-        <button id="btnTickets" class="btn btn-ghost">Requests (0)</button>
-        <button id="btnReports" class="btn btn-ghost">Field Scans (0)</button>
-        <button id="btnSessionHistory" class="btn btn-ghost">History</button>
-        <button id="btnSoundToggle" class="btn btn-ghost" title="Toggle audio chime when customer connects">Sound: On</button>
-        <button id="btnNoticeBanner" class="btn btn-ghost hidden">Notice</button>
-        <button id="btnManageUsers" class="btn btn-ghost hidden">Users &amp; Tokens</button>
-        <button id="btnCreditLedger" class="btn btn-ghost">Token Log</button>
-        <button id="sessionTimerBadge" class="session-pill" title="Auto-logout countdown (click to configure timer)">Session: --:--</button>
-        <button id="btnAccountMenu" class="btn btn-ghost">Account</button>
-        <button id="btnLogout" class="btn btn-danger-outline">Logout</button>
-      </div>
+        <div id="topbarAdminGroup" class="topbar-nav-admin hidden">
+          <button id="btnNoticeBanner" class="btn btn-ghost hidden">Notice</button>
+          <button id="btnManageUsers" class="btn btn-ghost hidden">Users &amp; Tokens</button>
+        </div>
+      </nav>
     </div>
   </header>
 
@@ -421,6 +430,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/panel/app.js?v=1605"></script>
+  <script src="/panel/app.js?v=1606"></script>
 </body>
 </html>

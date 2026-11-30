@@ -209,12 +209,14 @@ function renderUserHeader() {
       : state.user.username;
   el.loggedUserBadge.textContent = `${display} · ${roleLabel(state.user.role)}`;
 
+  const adminGroup = document.getElementById('topbarAdminGroup');
   if (state.user.role === 'super_admin') {
     el.creditBadge.textContent = 'Tokens: Unlimited';
     el.creditBadge.className = 'credit-pill';
     el.btnManageUsers.textContent = 'Admins, Branding & Tokens';
     el.btnManageUsers.classList.remove('hidden');
     el.btnNoticeBanner.classList.remove('hidden');
+    if (adminGroup) adminGroup.classList.remove('hidden');
   } else if (state.user.role === 'admin') {
     const credits = Number(state.user.credits || 0);
     el.creditBadge.textContent = `Tokens: ${credits}`;
@@ -222,12 +224,14 @@ function renderUserHeader() {
     el.btnManageUsers.textContent = 'My Staff & Tokens';
     el.btnManageUsers.classList.remove('hidden');
     el.btnNoticeBanner.classList.remove('hidden');
+    if (adminGroup) adminGroup.classList.remove('hidden');
   } else {
     const credits = Number(state.user.credits || 0);
     el.creditBadge.textContent = `Tokens: ${credits}`;
     el.creditBadge.className = `credit-pill ${credits > 0 ? 'ok' : 'empty'}`;
     el.btnManageUsers.classList.add('hidden');
     el.btnNoticeBanner.classList.add('hidden');
+    if (adminGroup) adminGroup.classList.add('hidden');
   }
 
   const noticeText = (state.user.effectiveBranding && state.user.effectiveBranding.noticeBanner) || '';

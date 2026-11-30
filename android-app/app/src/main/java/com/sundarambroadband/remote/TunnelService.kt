@@ -548,6 +548,26 @@ class TunnelService : Service() {
         }
     }
 
+    private fun minimalFallbackHeaders(canonicalHeaders: Map<String, String>): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        val keep = setOf("Accept", "Content-Type", "Referer", "Origin", "User-Agent", "Authorization", "X-Requested-With")
+        for ((k, v) in canonicalHeaders) {
+            if (k == "Cookie") {
+                val nonEmptyCookies = v.split(';')
+                    .map { it.trim() }
+                    .filter { part ->
+                        val eq = part.indexOf('=')
+                        eq > 0 && part.substring(eq + 1).isNotBlank()
+                    }
+                    .joinToString("; ")
+                if (nonEmptyCookies.isNotEmpty()) out["Cookie"] = nonEmptyCookies
+            } else if (k in keep) {
+                out[k] = v
+            }
+        }
+        return out
+    }
+
     private fun tryRawHttpFallbackOrError(
         ws: WebSocket,
         reqId: String,
@@ -561,6 +581,7 @@ class TunnelService : Service() {
         originalError: Exception
     ) {
         val wNet = currentWifiNet
+        var fallbackErrMsg = ""
         if (targetScheme == "http" && wNet != null && !stopping) {
             try {
                 val rawResp = rawHttpFallbackOverWifi(
@@ -574,15 +595,68 @@ class TunnelService : Service() {
                 )
                 sendRouterHttpResponse(ws, reqId, rawResp.first, rawResp.second, rawResp.third, reqBytes.size)
                 return
-            } catch (_: Exception) {
+            } catch (firstErr: Exception) {
+                fallbackErrMsg = firstErr.message ?: firstErr.javaClass.simpleName
+                if (fallbackErrMsg.contains("echoed", ignoreCase = true) ||
+                    fallbackErrMsg.contains("Empty", ignoreCase = true)
+                ) {
+                    try {
+                        val rawRetry = rawHttpFallbackOverWifi(
+                            wifiNet = wNet,
+                            targetIp = targetIp,
+                            targetPort = targetPort,
+                            method = method,
+                            safePath = safePath,
+                            canonicalHeaders = minimalFallbackHeaders(canonicalHeaders),
+                            reqBytes = reqBytes
+                        )
+                        sendRouterHttpResponse(ws, reqId, rawRetry.first, rawRetry.second, rawRetry.third, reqBytes.size)
+                        return
+                    } catch (retryErr: Exception) {
+                        fallbackErrMsg = retryErr.message ?: retryErr.javaClass.simpleName
+                    }
+                }
             }
         }
+        val detail = if (fallbackErrMsg.isNotBlank()) " [raw: $fallbackErrMsg]" else ""
         sendErrorResponse(
             ws,
             reqId,
             502,
-            "Router unreachable ($targetIp): ${originalError.message ?: originalError.javaClass.simpleName}"
+            "Router unreachable ($targetIp): ${originalError.message ?: originalError.javaClass.simpleName}$detail"
         )
+    }
+
+    private fun decodeChunkedHttpBody(raw: ByteArray, startOffset: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        var pos = startOffset
+        try {
+            while (pos < raw.size) {
+                var lineEnd = pos
+                while (lineEnd < raw.size && raw[lineEnd] != '\n'.code.toByte()) {
+                    lineEnd++
+                }
+                val sizeLine = String(raw, pos, lineEnd - pos, Charsets.ISO_8859_1)
+                    .substringBefore(';')
+                    .trim()
+                if (sizeLine.isEmpty()) {
+                    pos = lineEnd + 1
+                    continue
+                }
+                val chunkSize = sizeLine.toInt(16)
+                pos = if (lineEnd < raw.size) lineEnd + 1 else raw.size
+                if (chunkSize <= 0) break
+                val copyLen = minOf(chunkSize, raw.size - pos)
+                if (copyLen <= 0) break
+                out.write(raw, pos, copyLen)
+                pos += copyLen
+                if (pos < raw.size && raw[pos] == '\r'.code.toByte()) pos++
+                if (pos < raw.size && raw[pos] == '\n'.code.toByte()) pos++
+            }
+            return out.toByteArray()
+        } catch (_: Exception) {
+            return raw.copyOfRange(startOffset, raw.size)
+        }
     }
 
     private fun rawHttpFallbackOverWifi(
@@ -619,7 +693,7 @@ class TunnelService : Service() {
                     reqHead.append("$safeName: $safeVal\r\n")
                 }
             }
-            if (method != "GET" && method != "HEAD" && reqBytes.isNotEmpty()) {
+            if (method != "GET" && method != "HEAD") {
                 reqHead.append("Content-Length: ${reqBytes.size}\r\n")
             }
             reqHead.append("Accept-Encoding: identity\r\n")
@@ -635,6 +709,15 @@ class TunnelService : Service() {
             val baos = java.io.ByteArrayOutputStream()
             val buf = ByteArray(8192)
             var total = 0
+            var headersParsed = false
+            var headerStartOffset = 0
+            var bodyStartOffset = 0
+            var expectedContentLen = -1
+            var isChunked = false
+            var parsedHeaderLines: List<String> = emptyList()
+            val tailWindow = ByteArray(10)
+            var tailLen = 0
+
             while (total < MAX_ROUTER_RESPONSE_BYTES) {
                 val n = try {
                     input.read(buf, 0, minOf(buf.size, MAX_ROUTER_RESPONSE_BYTES - total))
@@ -644,45 +727,96 @@ class TunnelService : Service() {
                 if (n <= 0) break
                 baos.write(buf, 0, n)
                 total += n
+
+                val keep = minOf(10, tailLen + n)
+                val combinedTail = ByteArray(tailLen + n)
+                System.arraycopy(tailWindow, 0, combinedTail, 0, tailLen)
+                System.arraycopy(buf, 0, combinedTail, tailLen, n)
+                System.arraycopy(combinedTail, combinedTail.size - keep, tailWindow, 0, keep)
+                tailLen = keep
+
+                if (!headersParsed) {
+                    val snapshot = baos.toByteArray()
+                    val asLatin = String(snapshot, Charsets.ISO_8859_1)
+                    val trimmedStart = asLatin.indexOfFirst { it != '\r' && it != '\n' && it != ' ' }.coerceAtLeast(0)
+                    if (asLatin.startsWith("HTTP/", trimmedStart, ignoreCase = true)) {
+                        var sepIdx = asLatin.indexOf("\r\n\r\n", trimmedStart)
+                        var sepLen = 4
+                        val lfSep = asLatin.indexOf("\n\n", trimmedStart)
+                        if (lfSep >= 0 && (sepIdx < 0 || lfSep < sepIdx)) {
+                            sepIdx = lfSep
+                            sepLen = 2
+                        }
+                        if (sepIdx >= 0) {
+                            headersParsed = true
+                            headerStartOffset = trimmedStart
+                            bodyStartOffset = sepIdx + sepLen
+                            parsedHeaderLines = asLatin.substring(headerStartOffset, sepIdx).split(Regex("\\r?\\n"))
+                            for (i in 1 until parsedHeaderLines.size) {
+                                val line = parsedHeaderLines[i]
+                                val colon = line.indexOf(':')
+                                if (colon <= 0) continue
+                                val hName = line.substring(0, colon).trim().lowercase(Locale.US)
+                                val hVal = line.substring(colon + 1).trim()
+                                if (hName == "content-length") {
+                                    expectedContentLen = hVal.toIntOrNull()?.takeIf { it >= 0 } ?: -1
+                                } else if (hName == "transfer-encoding" && hVal.contains("chunked", ignoreCase = true)) {
+                                    isChunked = true
+                                }
+                            }
+                        }
+                    } else if (trimmedStart < asLatin.length && asLatin.length - trimmedStart > 16) {
+                        val preview = asLatin.substring(trimmedStart).trimStart()
+                        if (preview.startsWith("cookie ", ignoreCase = true)) {
+                            throw IOException("Router echoed raw headers without HTTP response")
+                        }
+                    }
+                }
+
+                if (headersParsed) {
+                    if (expectedContentLen >= 0 && total >= bodyStartOffset + expectedContentLen) {
+                        break
+                    }
+                    if (isChunked && tailLen >= 5) {
+                        val tailStr = String(tailWindow, 0, tailLen, Charsets.ISO_8859_1)
+                        if (tailStr.endsWith("0\r\n\r\n") || tailStr.endsWith("0\n\n")) {
+                            break
+                        }
+                    }
+                }
             }
+
             val raw = baos.toByteArray()
             if (raw.isEmpty()) throw IOException("Empty raw response from router")
 
-            val asLatin = String(raw, Charsets.ISO_8859_1)
-            val trimmedStart = asLatin.indexOfFirst { it != '\r' && it != '\n' && it != ' ' }.coerceAtLeast(0)
-            if (!asLatin.startsWith("HTTP/", trimmedStart, ignoreCase = true)) {
-                val preview = asLatin.substring(trimmedStart).trimStart()
-                if (preview.startsWith("cookie ", ignoreCase = true) ||
-                    preview.startsWith("Cookie ", ignoreCase = true)
-                ) {
-                    throw IOException("Router echoed raw headers without HTTP response")
+            if (!headersParsed) {
+                val asLatin = String(raw, Charsets.ISO_8859_1)
+                val trimmedStart = asLatin.indexOfFirst { it != '\r' && it != '\n' && it != ' ' }.coerceAtLeast(0)
+                if (!asLatin.startsWith("HTTP/", trimmedStart, ignoreCase = true)) {
+                    val preview = asLatin.substring(trimmedStart).trimStart()
+                    if (preview.startsWith("cookie ", ignoreCase = true)) {
+                        throw IOException("Router echoed raw headers without HTTP response")
+                    }
+                    val bodySlice = if (trimmedStart > 0) raw.copyOfRange(trimmedStart, raw.size) else raw
+                    val guessedCt = if (preview.startsWith("<")) {
+                        "text/html; charset=utf-8"
+                    } else {
+                        "application/octet-stream"
+                    }
+                    return Triple(200, JSONObject().put("content-type", guessedCt), bodySlice)
                 }
-                val bodySlice = if (trimmedStart > 0) raw.copyOfRange(trimmedStart, raw.size) else raw
-                val guessedCt = if (preview.startsWith("<")) {
-                    "text/html; charset=utf-8"
-                } else {
-                    "application/octet-stream"
-                }
-                return Triple(200, JSONObject().put("content-type", guessedCt), bodySlice)
+                val lines = asLatin.substring(trimmedStart).split(Regex("\\r?\\n"))
+                val statusMatch = Regex("^HTTP/\\d\\.\\d\\s+(\\d{3})").find(lines.firstOrNull().orEmpty())
+                val status = statusMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 200
+                return Triple(status, JSONObject(), ByteArray(0))
             }
 
-            var sepIdx = asLatin.indexOf("\r\n\r\n", trimmedStart)
-            var sepLen = 4
-            val lfSep = asLatin.indexOf("\n\n", trimmedStart)
-            if (lfSep >= 0 && (sepIdx < 0 || lfSep < sepIdx)) {
-                sepIdx = lfSep
-                sepLen = 2
-            }
-            val headerBlock = if (sepIdx >= 0) asLatin.substring(trimmedStart, sepIdx) else asLatin.substring(trimmedStart)
-            val bodyBytes = if (sepIdx >= 0) raw.copyOfRange(sepIdx + sepLen, raw.size) else ByteArray(0)
-
-            val lines = headerBlock.split(Regex("\\r?\\n"))
-            val statusMatch = Regex("^HTTP/\\d\\.\\d\\s+(\\d{3})").find(lines.firstOrNull().orEmpty())
+            val statusMatch = Regex("^HTTP/\\d\\.\\d\\s+(\\d{3})").find(parsedHeaderLines.firstOrNull().orEmpty())
             val status = statusMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 200
             val resHeaders = JSONObject()
             val cookieArr = JSONArray()
-            for (i in 1 until lines.size) {
-                val line = lines[i]
+            for (i in 1 until parsedHeaderLines.size) {
+                val line = parsedHeaderLines[i]
                 val colon = line.indexOf(':')
                 if (colon <= 0) continue
                 val name = line.substring(0, colon).trim().lowercase(Locale.US)
@@ -696,6 +830,11 @@ class TunnelService : Service() {
             }
             if (cookieArr.length() > 0) {
                 resHeaders.put("set-cookie", cookieArr)
+            }
+            val bodyBytes = when {
+                expectedContentLen >= 0 -> raw.copyOfRange(bodyStartOffset, minOf(raw.size, bodyStartOffset + expectedContentLen))
+                isChunked -> decodeChunkedHttpBody(raw, bodyStartOffset)
+                else -> raw.copyOfRange(bodyStartOffset, raw.size)
             }
             return Triple(status, resHeaders, bodyBytes)
         }
@@ -913,7 +1052,7 @@ class TunnelService : Service() {
     ): OkHttpClient {
         val routerDispatcher = Dispatcher().apply {
             maxRequests = 16
-            maxRequestsPerHost = 1
+            maxRequestsPerHost = 4
         }
         val builder = OkHttpClient.Builder()
             .socketFactory(wifiNet.socketFactory)

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Staff Login — Sundaram Broadband</title>
   <link rel="icon" type="image/png" href="/panel/assets/logo-icon.png" />
-  <link rel="stylesheet" href="/panel/styles.css?v=1604" />
+  <link rel="stylesheet" href="/panel/styles.css?v=1606" />
 </head>
 <body class="login-body">
   <main class="login-wrap">
@@ -29,19 +29,6 @@
           <button type="button" id="togglePass" class="pass-toggle" aria-label="Show password">Show</button>
         </div>
 
-        <label for="loginSessionTimeout">Auto-Logout Session Timer</label>
-        <select id="loginSessionTimeout">
-          <option value="">Use Account Default</option>
-          <option value="15">15 minutes</option>
-          <option value="30">30 minutes</option>
-          <option value="60">1 hour</option>
-          <option value="120">2 hours</option>
-          <option value="240">4 hours</option>
-          <option value="480">8 hours</option>
-          <option value="720">12 hours</option>
-          <option value="1440">24 hours</option>
-        </select>
-
         <button type="submit" id="btnLoginSubmit" class="btn btn-primary btn-full">Sign In</button>
       </form>
 
@@ -56,7 +43,6 @@
     const loginNotice = document.getElementById('loginNotice');
     const loginError = document.getElementById('loginError');
     const passInput = document.getElementById('loginPassword');
-    const timeoutSelect = document.getElementById('loginSessionTimeout');
     const togglePass = document.getElementById('togglePass');
     const btnSubmit = document.getElementById('btnLoginSubmit');
 
@@ -92,9 +78,6 @@
         username: document.getElementById('loginUsername').value.trim(),
         password: passInput.value,
       };
-      if (timeoutSelect.value) {
-        payload.sessionTimeoutMinutes = Number(timeoutSelect.value);
-      }
 
       try {
         const res = await fetch('/api/auth/login', {

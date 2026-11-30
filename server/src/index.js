@@ -1158,15 +1158,36 @@ function createAppServer(options = {}) {
 
   // 6. Protected Path-based Router Proxy (`/r/<token-or-code>/*`)
   app.all(['/r/:code', '/r/:code/*'], requireStaffPage, rawBodyParser, (req, res) => {
-    const session = store.getByCodeOrSlug(req.params.code);
+    const rawIdentifier = String(req.params.code || '').trim();
+    const session = store.getByCodeOrSlug(rawIdentifier);
     if (!session) {
+      if (!/^(?:\d{6}|rx-[a-f0-9]+)$/i.test(rawIdentifier)) {
+        const fallback = resolveFallbackSession(req, req.staffUser);
+        if (fallback) {
+          const fbPrefix = `/r/${fallback.routeId}`;
+          const suffixPart = req.params[0] ? `/${req.params[0]}` : '';
+          const queryIdx = req.originalUrl.indexOf('?');
+          const query = queryIdx >= 0 ? req.originalUrl.slice(queryIdx) : '';
+          let recoveredPath = `/${rawIdentifier}${suffixPart}`;
+          recoveredPath = stripDuplicateProxyPrefix(recoveredPath, fbPrefix);
+          recoveredPath = stripDuplicateProxyPrefix(recoveredPath, `/r/${fallback.session.code}`);
+          return forwardHttpToPhone({
+            store,
+            session: fallback.session,
+            req,
+            res,
+            targetPath: `${recoveredPath}${query}`,
+            prefix: fbPrefix,
+            routeId: fallback.routeId,
+          });
+        }
+      }
       return res.status(404).send('Invalid or expired session code.');
     }
     if (!canAccessSession(req.staffUser, session)) {
       return res.status(403).send('Access denied: session belongs to another company/user.');
     }
 
-    const rawIdentifier = String(req.params.code || '').trim();
     const routeId =
       rawIdentifier.toLowerCase() === String(session.slug || '').toLowerCase()
         ? session.slug
